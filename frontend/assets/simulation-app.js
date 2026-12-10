@@ -126,27 +126,28 @@ export class SimulationApp {
   if(this.data?.build?.message)return this.data.build.message;
   return this.available===false?this.reason:'';
  }
- mountBuilder(host,plan={},saving=false,toggle){
+ mountBuilder(host,{text,onInput,pending,saving,unavailable,message,onSubmit}){
   if(!this.builder){
    const form=document.createElement('form');this.builder=form;form.className='task-form';
    const label=document.createElement('label');label.textContent='希望开放哪些输入、展示哪些结果？';
    const request=document.createElement('textarea');request.maxLength=3000;request.rows=4;
-   request.value=this.saved.buildText||'';request.placeholder='留空时，DSH 根据本题的计算需求选择。';
-   request.oninput=()=>{this.saved.buildText=request.value;this.remember();};
+   request.placeholder='留空时，DSH 根据本题的计算需求选择。';
    label.append(request);
    const submit=document.createElement('button');submit.type='submit';submit.className='text-button';
    const note=document.createElement('p');note.className='drawer-note';note.setAttribute('role','status');
    form.append(label,submit,note);
   }
-  const form=this.builder,pending=['waiting','building'].includes(plan?.state);
+  const form=this.builder,request=form.querySelector('textarea');
+  if(request.value!==text)request.value=text;
+  request.oninput=()=>onInput(request.value);
   if(host.firstElementChild!==form)host.replaceChildren(form);
-  form.querySelector('textarea').disabled=pending||saving;
+  request.disabled=pending||saving;
   const submit=form.querySelector('button');
-  submit.textContent=pending?'停止生成':'开启生成计算器';
-  submit.disabled=saving||(!pending&&(!this.data||this.available===false));
-  form.onsubmit=event=>{event.preventDefault();if(!submit.disabled)void toggle(!pending);};
-  const note=form.querySelector('p'),message=plan?.message||this.buildNote||('基准工况 '+this.root+'。生成时读取已保存结果。');
-  if(note.textContent!==message)note.textContent=message;
+  submit.textContent=pending?'停止生成':'提交构建要求';
+  submit.disabled=saving||(!pending&&unavailable);
+  form.onsubmit=event=>{event.preventDefault();if(!submit.disabled)void onSubmit(!pending);};
+  const note=form.querySelector('p'),status=message||(pending?'已提交构建要求':'有可用的计算结果后开始生成。');
+  if(note.textContent!==status)note.textContent=status;
  }
  mount(host){
   const spec=this.spec,signature=JSON.stringify([this.key,spec.parameters,spec.title]);

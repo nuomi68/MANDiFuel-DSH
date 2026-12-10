@@ -6,8 +6,10 @@ from http.server import SimpleHTTPRequestHandler,ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote,urlsplit,parse_qs,quote
 import json
+import task_uploads
 import os
 import secrets
+import shutil
 import signal
 import socket
 import re
@@ -54,21 +56,20 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 if path=='/api/tasks':
                     return self.send_json(manager.list(),head=head)
-                if path=='/api/runtime':return self.send_json({'enabled':True,'native':True,'protocol':7,'token':TOKEN},head=head)
+                if path=='/api/runtime':return self.send_json({'enabled':True,'native':True,'protocol':7,'taskUploads':True,'token':TOKEN},head=head)
                 if path=='/api/health':return self.send_json({'status':'ok','mode':'native-harness-workbench','protocol':7,'tasks':sum(not t['draft'] for t in manager.list()),'observer':manager.dashboard.health()},head=head)
                 parts=path.strip('/').split('/')
                 if len(parts)>=3 and parts[1]=='tasks':
                     ident=parts[2];resource=parts[3] if len(parts)==4 else None
                     if len(parts)==3:return self.send_json(manager.snapshot(ident),head=head)
+                    if resource=='routing':return self.send_json(manager.routing(ident),head=head)
+                    if resource=='uploads':return self.send_json(task_uploads.listing(manager,ident),head=head)
                     if resource=='calculator':
                         from calculator_api import get
                         return self.send_json(get(manager,ident,parse_qs(parsed.query)),head=head)
                     if resource=='fields':return self.send_json(manager.fields(ident,parse_qs(parsed.query).get('view',[None])[0]),head=head)
                     if resource=='study':return self.send_json(manager.study(ident),head=head)
                     if resource=='observe':return self.send_json(manager.dashboard.inspect(ident),head=head)
-                    if resource=='evidence':
-                        query=parse_qs(parsed.query)
-                        return self.send_json(manager.evidence.index(ident,query.get('claim',[None])[0],query.get('source',[None])[0]),head=head)
                     if resource=='frontend':
                         from frontend_session import snapshot
                         query=parse_qs(parsed.query)
@@ -84,8 +85,12 @@ class Handler(SimpleHTTPRequestHandler):
                     if resource=='events':return self.send_json(manager.events(ident),head=head)
                     if resource=='stream' and not head:return self.stream(ident)
                     if resource=='file':
-                        p=manager.file(ident,parse_qs(parsed.query).get('path',[''])[0]);body=p.read_bytes();self.send_response(200);self.send_header('Content-Type','application/octet-stream');self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(p.name));self.send_header('Content-Length',str(len(body)));self.end_headers()
-                        if not head:self.wfile.write(body)
+                        p=manager.file(ident,parse_qs(parsed.query).get('path',[''])[0])
+                        with p.open('rb') as source:
+                            self.send_response(200);self.send_header('Content-Type','application/octet-stream')
+                            self.send_header('Content-Disposition',"attachment; filename*=UTF-8''"+quote(p.name))
+                            self.send_header('Content-Length',str(os.fstat(source.fileno()).st_size));self.end_headers()
+                            if not head:shutil.copyfileobj(source,self.wfile)
                         return
                 return self.send_json({'error':'未找到资源'},404,head=head)
             except KeyError:return self.send_json({'error':'任务不存在'},404,head=head)
@@ -100,6 +105,13 @@ class Handler(SimpleHTTPRequestHandler):
         if not self.local_request() or not secrets.compare_digest(self.headers.get('X-Workbench-Token',''),TOKEN):return self.send_json({'error':'本地会话校验失败，请刷新页面'},403)
         try:
             length=int(self.headers.get('Content-Length','0'))
+            route=urlsplit(self.path).path
+            attachment=re.fullmatch(r'/api/tasks/(task-[0-9a-f]{16})/uploads',route)
+            if attachment:
+                if self.headers.get_content_type()!='application/octet-stream':
+                    raise ValueError('文件请求格式无效')
+                return self.send_json(task_uploads.upload(self.server.manager,attachment[1],
+                    self.headers.get('X-Upload-Name',''),length,self.rfile),201)
             if not 0<length<=262144:raise ValueError('请求大小无效')
             data=json.loads(self.rfile.read(length))
             if not isinstance(data,dict):raise ValueError('请求必须是 JSON 对象')
@@ -107,10 +119,13 @@ class Handler(SimpleHTTPRequestHandler):
             if path=='/api/process-briefs':
                 from process_briefs import pending
                 return self.send_json(pending(manager))
-            if path=='/api/draft':return self.send_json(manager.draft())
+            if path=='/api/draft':return self.send_json(manager.draft(fresh=data.get('fresh') is True,resume=data.get('resumeId')))
             if path=='/api/adopt':return self.send_json(manager.adopt(str(data['cwd']),str(data['sessionId'])))
             if path=='/api/tasks':return self.send_json(manager.prepare(str(data.get('prompt','')),str(data.get('title','')),data.get('source')),201)
             if len(parts)==4 and parts[:2]==['api','tasks']:
+                if parts[3]=='layout-request':
+                    if not self.server.layout_enabled:return self.send_json({'error':'图表调整服务当前未开启。'},503)
+                    return self.send_json(manager.request_layout(parts[2],data),202)
                 if parts[3]=='process-summary':
                     from process_briefs import publish
                     return self.send_json(publish(manager,parts[2],data))
@@ -165,7 +180,7 @@ def main():
     except OSError as error:
         parser.exit(1,f'工作台无法启动：端口 {args.port} 不可用（{error.strerror}）。\n请在旧服务的终端按 Ctrl+C 结束旧实例后重试，或使用 --port 指定其他端口。\n')
     manager=TaskRegistry(args.data_dir)
-    server=ThreadingHTTPServer(('127.0.0.1',0),partial(Handler,directory=str(ROOT)));server.manager=manager
+    server=ThreadingHTTPServer(('127.0.0.1',0),partial(Handler,directory=str(ROOT)));server.manager=manager;server.layout_enabled=not args.no_presenter
     threading.Thread(target=server.serve_forever,daemon=True).start()
     runtime=manager.root/'native-host';runtime.mkdir(exist_ok=True);patch=runtime/'workbench.patch.yml'
     patch.write_text('- insert:\n    - id: mandifuel-native-workbench\n      name: '+json.dumps(str(ROOT/'native-plugin/index.mjs'))+'\n')

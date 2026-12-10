@@ -15,7 +15,6 @@ CATALOG = {
     'document': {'version': 1, 'mode': ['above', 'below', 'replace'], 'root': 'main component tree', 'aside':'optional component tree below DSH chat; moves below main content when chat is closed or on mobile', 'scope':['all','overview','model'], 'datasets': {'id': {'file': 'workspace-relative JSON or CSV with a header; optional rows:path and columns:[{id,path,label,unit}] map ordinary terminal records without changing source; CSV uses its actual header IDs, finite numeric cells and null for empty cells'}}},
     'containers': {'row': 'children', 'column': 'children', 'grid': 'columns 1–4, children', 'tabs': 'children with titles'},
     'components': {
-        'evidence':'claims:[ev-ID] renders verifier-owned quantity rows; no agent-supplied value or status. All components may add evidence:[ev-ID] for clickable source citations. Read ui_inspect(target="evidence") first.',
         'chart': 'mixed scientific marks: series [{label,source,x?,y?,mark:line|scatter|bar|interval,color?,dash:solid|dash|dot,marker:none|circle|square|triangle|diamond,width?,size?,opacity?,step?,order:source|x,xLow?,xHigh?,yLow?,yHigh?}]; xAxis/yAxis:{label?,scale:linear|log,min?,max?,reverse?,grid?,ticks?:numeric array}; references:[{axis:x|y,value or from/to,label?,color?,dash?,opacity?}]; height:220–800,legend:bottom|right|none,caption?',
         'lineChart': 'same as chart; default line mark',
         'barChart': 'same as chart; default bar mark, supports categorical x',
@@ -137,10 +136,7 @@ def validate_ui(document):
             try:return validate_source(source)
             except ValueError as error:raise ValueError('展示组件 '+node['id']+'：'+str(error)) from error
         if kind not in TYPES: fail('未注册的组件类型：'+str(kind))
-        allowed={'id','type','title','visible','evidence'}
-        def evidence_ids(value):
-            if not isinstance(value,list) or not 1<=len(value)<=12 or any(not isinstance(v,str) or not re.fullmatch(r'ev-[a-f0-9]{20}',v) for v in value) or len(value)!=len(set(value)):fail('核查引用需要 1–12 个真实结论 ID')
-        if 'evidence' in node:evidence_ids(node['evidence'])
+        allowed={'id','type','title','visible'}
         if 'title' in node:string(node['title'])
         if 'visible' in node:expression_parameters(node['visible'])
         if kind in CONTAINERS:
@@ -162,7 +158,6 @@ def validate_ui(document):
             allowed.add('source')
             if node_source(node.get('source'))['kind']!='probeHistory':fail('测点说明需要绑定测点历程')
         elif kind=='text':allowed.add('text');string(node.get('text'),4000)
-        elif kind=='evidence':allowed.add('claims');evidence_ids(node.get('claims'))
         elif kind=='image':
             allowed|={'file','alt','caption'};image_path=Path(string(node.get('file'),500));string(node.get('alt'),500)
             if image_path.is_absolute() or '..' in image_path.parts or image_path.suffix.lower() not in {'.png','.jpg','.jpeg','.webp'}:fail('图片需要工作区内的 PNG/JPEG/WebP 文件')

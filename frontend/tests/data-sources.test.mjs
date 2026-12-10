@@ -10,6 +10,13 @@ test('history statistics and profiles use actual stored frames and cell coordina
  assert.deepEqual((await resolveSource({kind:'profile',field:'T',axis:'x'},context)).rows,[{x:0,value:320},{x:2,value:500}]);
  assert.deepEqual((await resolveSource({kind:'profile',field:'T',axis:'cell',time:0},context)).rows,[{x:0,value:300},{x:1,value:400}]);
 });
+test('radial profiles and probes follow the verified axis of a native section',async()=>{
+ const section={...mesh,wedgeGeometry:{axis:'x'},cellCenters:[[10,0,1],[10,0,2]]};
+ const ctx={...context,getViewData:async()=>({data:{...data,meshes:{m:section}},meta})};
+ const table=await resolveSource({kind:'profile',field:'T',axis:'r'},ctx);
+ assert.deepEqual(table.rows.map(row=>row.x),[1,2]);
+ assert.equal(nearestCell(section,[10,2,0]).index,1);
+});
 test('coordinate profiles retain the verified mesh unit without inventing a conversion',async()=>{
  const ctx={...context,getViewData:async()=>({data,meta:{...meta,coordinateBounds:{unit:'m'}}})};
  const table=await resolveSource({kind:'profile',field:'T',axis:'x'},ctx);assert.equal(table.columns[0].unit,'m');assert.deepEqual(table.rows,[{x:0,value:320},{x:2,value:500}]);

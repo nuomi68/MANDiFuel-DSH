@@ -17,7 +17,7 @@ import threading
 
 INDEX='delivery/workspace-observation.json'
 SCHEMA='mandifuel.workspace-observation/v1'
-IGNORE={'delivery','.git','sources','source-case','reference-case','source-candidates','node_modules','__pycache__'}
+IGNORE={'user-uploads','delivery','.git','sources','source-case','reference-case','source-candidates','node_modules','__pycache__'}
 
 
 def completed_frame(case):
@@ -38,31 +38,84 @@ def stamp(path):
     s=path.stat();return [s.st_mtime_ns,s.st_size]
 
 
-def discover_cases(work,roots=()):
-    work=Path(work).resolve();found={}
-    for base,dirs,files in os.walk(work,followlinks=False):
-        rel=Path(base).relative_to(work)
-        dirs[:]=sorted(d for d in dirs if d not in IGNORE and not (Path(base)/d).is_symlink())
-        if len(rel.parts)>5:dirs[:]=[];continue
-        if 'system' in dirs and 'constant' in dirs and local_file(work,Path(base)/'system/controlDict'):
-            found[str(rel) or '.']=Path(base)
-            dirs[:]=[d for d in dirs if d not in {'system','constant','0'} and not re.fullmatch(r'[0-9.eE+-]+',d)]
+class ScanLimit(ValueError):
+    pass
+
+
+class ScanBudget:
+    """One budget shared by all directory discovery in a background pass."""
+    def __init__(self, limit=32768):
+        self.limit=limit
+        self.visited=0
+
+    def entries(self, path):
+        try:
+            stream=os.scandir(path)
+        except (FileNotFoundError,NotADirectoryError):
+            return
+        with stream:
+            for entry in stream:
+                if self.visited>=self.limit:
+                    raise ScanLimit(f'自动目录发现已达 {self.limit} 项上限，保留已有索引')
+                self.visited+=1
+                yield entry
+
+    def walk(self, path):
+        pending=[Path(path)]
+        while pending:
+            directory=pending.pop()
+            dirs=[];files=[]
+            for entry in self.entries(directory):
+                if entry.is_dir(follow_symlinks=False):dirs.append(entry.name)
+                elif not entry.is_symlink():files.append(entry.name)
+            yield directory,dirs,files
+            pending.extend(directory/name for name in reversed(dirs))
+
+
+def solver_output_dir(name):
+    return bool(re.fullmatch(r'[0-9.eE+-]+|processor[0-9]+|processors[0-9]+(?:_[0-9-]+)?',name)) or name in {'polyMesh','postProcessing'}
+
+
+def case_directories(work,budget):
+    def visit(path,depth):
+        if local_file(work,path/'system/controlDict') and (path/'constant').is_dir():
+            yield path
+            return
+        if depth>=6:return
+        for entry in budget.entries(path):
+            if (entry.name not in IGNORE and entry.name not in {'postProcessing','polyMesh'}
+                and not re.fullmatch(r'processors?[0-9]+(?:_[0-9-]+)?',entry.name)
+                and entry.is_dir(follow_symlinks=False)):
+                yield from visit(Path(entry.path),depth+1)
+    yield from visit(work,0)
+
+
+def discover_cases(work,roots=(),budget=None,latest_cache=None):
+    budget=budget or ScanBudget()
+    work=Path(work).resolve()
+    found={str(case.relative_to(work)):case for case in case_directories(work,budget)}
     for root in roots:
         case=(work/root).resolve()
         if case.is_relative_to(work) and local_file(work,case/'system/controlDict'):found[str(case.relative_to(work)) or '.']=case
     cases=[]
     for root,case in sorted(found.items()):
         mesh=case/'constant/polyMesh';ready=all(local_file(work,mesh/n) for n in ('points','faces','owner','neighbour','boundary'))
-        times=[]
-        for d in case.iterdir():
-            if not d.is_dir() or d.is_symlink():continue
-            try:value=float(d.name)
-            except ValueError:continue
-            if math.isfinite(value) and value>0:times.append((value,d))
-        latest=max(times,key=lambda t:t[0])[1] if times else None
+        stat=case.stat()
+        signature=(stat.st_dev,stat.st_ino,stat.st_mtime_ns,stat.st_ctime_ns)
+        cached=latest_cache.get(root) if latest_cache is not None else None
+        if cached and cached[0]==signature:
+            latest=cached[1]
+        else:
+            latest=None;latest_value=0
+            for entry in budget.entries(case):
+                try:value=float(entry.name)
+                except ValueError:continue
+                if math.isfinite(value) and value>latest_value and entry.is_dir(follow_symlinks=False):
+                    latest_value=value;latest=Path(entry.path)
+            if latest_cache is not None:latest_cache[root]=(signature,latest)
         fields=[];signature=[]
         if latest:
-            for p in sorted(latest.iterdir()):
+            for p in sorted(Path(entry.path) for entry in budget.entries(latest)):
                 if local_file(work,p) and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*',p.name):fields.append(p.name);signature.append([p.name,*stamp(p)])
         receipt={};receipt_path=case/'.mandifuel-execution.json'
         if local_file(work,receipt_path):
@@ -71,22 +124,26 @@ def discover_cases(work,roots=()):
             except (ValueError,OSError):pass
         inputs=[]
         for name in ('0','constant','system'):
-            for base,dirs,files in os.walk(case/name,followlinks=False):
+            for base,dirs,files in budget.walk(case/name):
                 dirs[:]=sorted(d for d in dirs if d!='polyMesh' and not (Path(base)/d).is_symlink())
                 for filename in sorted(files):
                     p=Path(base)/filename
                     if not filename.startswith('.') and local_file(work,p):inputs.append([str(p.relative_to(work)),*stamp(p)])
         cases.append({'caseRoot':root,'meshReady':ready,'latestTime':latest.name if latest else None,'fields':fields,'signature':signature,'meshSignature':[stamp(mesh/n) for n in ('points','faces','owner','neighbour','boundary')] if ready else [],'inputs':inputs,'execution':receipt})
+    if latest_cache is not None:
+        for obsolete in latest_cache.keys()-found.keys():latest_cache.pop(obsolete)
     return cases
 
 
-def structured_files(work,cache):
+def structured_files(work,cache,budget=None):
     """Recognize data shapes, rather than case-specific inversion filenames."""
+    budget=budget or ScanBudget()
     files=[]
     candidates=[]
-    for base,dirs,names in os.walk(work,followlinks=False):
+    for base,dirs,names in budget.walk(work):
         rel=Path(base).relative_to(work)
-        dirs[:]=[d for d in dirs if d not in IGNORE and d not in {'case','cases','attempts','constant','system','0','scripts'} and not (Path(base)/d).is_symlink()] if len(rel.parts)<3 else []
+        in_case=(Path(base)/'system/controlDict').is_file()
+        dirs[:]=[d for d in dirs if d not in IGNORE and d not in {'case','cases','attempts','constant','system','0','scripts'} and not (in_case and solver_output_dir(d)) and d not in {'polyMesh','postProcessing'} and not re.fullmatch(r'processors?[0-9]+(?:_[0-9-]+)?',d)] if len(rel.parts)<3 else []
         # Host-generated models and observation overlays are already consumed
         # by _import. They are not new engineering evidence for a UI worker.
         if rel==Path('delivery'):dirs[:]=[d for d in dirs if d not in {'views','observed'}]
@@ -95,7 +152,7 @@ def structured_files(work,cache):
             if p.suffix.lower()=='.json':candidates.append(p)
             elif p.suffix.lower() in {'.csv','.md','.txt','.png','.jpg','.jpeg','.webp'} and p.name not in {'AGENTS.md','resources.md','request.txt'} and local_file(work,p) and p.stat().st_size<=10*1024*1024:
                 files.append({'path':str(p.relative_to(work)),'kind':'artifact','stamp':stamp(p)})
-    candidates.extend((work/'delivery').glob('*.json'))
+    candidates.extend(Path(e.path) for e in budget.entries(work/'delivery') if e.name.endswith('.json'))
     for p in sorted(candidates):
         if p.name in {'workbench.json','workspace-observation.json'} or not local_file(work,p) or p.stat().st_size>4*1024*1024:continue
         key=str(p.relative_to(work));signature=stamp(p)
@@ -123,11 +180,12 @@ def structured_files(work,cache):
 
 class WorkspaceWatcher:
     def __init__(self,settle_seconds=1.,clock=time.monotonic):
-        self.settle_seconds=settle_seconds;self.clock=clock;self.pending={};self.accepted={};self.file_cache={};self.attempts={};self.commit_lock=threading.RLock()
+        self.settle_seconds=settle_seconds;self.clock=clock;self.pending={};self.accepted={};self.file_cache={};self.latest_cache={};self.attempts={};self.commit_lock=threading.RLock()
 
     def scan(self,ident,work,study=None):
         work=Path(work).resolve();roots=[r['caseRoot'] for r in (study or {}).get('runs',[]) if r.get('caseRoot')]
-        cases=discover_cases(work,roots);files=structured_files(work,self.file_cache.setdefault(ident,{}))
+        budget=ScanBudget()
+        cases=discover_cases(work,roots,budget,self.latest_cache.setdefault(ident,{}));files=structured_files(work,self.file_cache.setdefault(ident,{}),budget)
         mapping=work/'delivery/observed/study-map.json'
         state={'cases':cases,'files':files,'mapping':stamp(mapping) if local_file(work,mapping) else None};signature=hashlib.sha256(json.dumps(state,sort_keys=True).encode()).hexdigest();now=self.clock()
         if self.accepted.get(ident)==signature:return None

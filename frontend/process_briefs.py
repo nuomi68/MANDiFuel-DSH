@@ -25,7 +25,10 @@ def observe(meta, payload):
     state = meta['processState']
     kind = payload['kind']
     if kind == 'prompt':
-        state['question'] = short_text(payload.get('text', '').split('用户请求：\n')[-1], 240)
+        text = payload.get('text', '')
+        if text.startswith('请使用当前准备的 MANDiFuel Skills 和本地资料完成任务。') and '\n\n用户请求：\n' in text:
+            text = text.split('\n\n用户请求：\n', 1)[1]
+        state['question'] = short_text(text, 240)
         state['recent'] = []
     role, value = {
         'tool': ('tool-call', payload.get('action')),

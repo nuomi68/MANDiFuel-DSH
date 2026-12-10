@@ -4,7 +4,7 @@ import sys
 from types import SimpleNamespace
 import unittest
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from axisymmetric import revolve_mesh,dimensionality
+from axisymmetric import revolve_mesh,dimensionality,wedge_end_view
 from presentation import validate_delivery,validate_presentation,requested_delivery
 
 
@@ -21,6 +21,18 @@ def wedge(gap=False):
 
 
 class AxisymmetricTests(unittest.TestCase):
+    def test_end_view_uses_wedge_boundaries_and_reports_full_angle(self):
+        points, faces, _, patches, _ = wedge()
+        for order, view in [((0, 1, 2), 'xy'), ((2, 0, 1), 'yz'), ((1, 2, 0), 'xz')]:
+            oriented = [[p[i] for i in order] for p in points]
+            _, _, wedges = dimensionality(oriented, faces, patches)
+            geometry = wedge_end_view(oriented, faces, wedges)
+            self.assertEqual(geometry['endView'], view)
+            self.assertAlmostEqual(geometry['openingDegrees'], math.degrees(.04))
+        for patch in patches:
+            patch.patch_type = 'empty'
+        self.assertIsNone(wedge_end_view(points, faces, dimensionality(points, faces, patches)[2]))
+
     def test_sweep_preserves_cell_mapping_and_meridional_gap(self):
         mesh=revolve_mesh(*wedge(gap=True),angle=270)
         self.assertEqual(set(mesh['cells']),{0,1});self.assertEqual(len(mesh['cellCenters']),2)

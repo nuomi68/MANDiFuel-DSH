@@ -133,6 +133,27 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue(self.registry.set_presenter(self.ident,{'state':'queued'}))
             self.assertNotIn('displayRequestRevision',self.registry.snapshot(self.ident)['task']['presenter'])
 
+    def test_chart_request_is_independent_idempotent_and_revisioned(self):
+        from slot_protocol import FrontendConflict
+        self.registry.native_event(self.ident,{'kind':'status','status':'running'})
+        before=self.registry.snapshot(self.ident)['task']
+        body={'id':'12345678-1234-1234-1234-123456789abc','text':'把曲线放到模型上方','baseRevision':0}
+        submit=lambda value:self.registry.request_layout(self.ident,value)['task']
+        task=submit(body);saved=task['layoutRequest'];rev=saved['revision']
+        self.assertEqual(task['status'],'running')
+        self.assertEqual(task['eventCount'],before['eventCount'])
+        self.assertEqual(submit(body)['layoutRequest'],saved)
+        other=dict(body,id='abcd1234-1234-1234-1234-123456789abc')
+        with self.assertRaises(FrontendConflict):submit(other)
+        self.assertEqual(submit(dict(other,baseRevision=rev))['layoutRequest']['revision'],rev+1)
+        self.assertFalse(self.registry.set_presenter(self.ident,{'state':'idle','displayRequestRevision':rev}))
+        self.registry.set_presenter(self.ident,{'state':'waiting','waitingForData':True,'displayRequestRevision':rev+1})
+        self.assertEqual(self.registry.snapshot(self.ident)['task']['layoutRequest']['state'],'data')
+        self.registry.set_presenter(self.ident,{'state':'idle','displayRequestRevision':rev+1,'operator':{'confirmed':True}})
+        task=self.registry.snapshot(self.ident)['task']
+        self.assertEqual(task['layoutRequest']['state'],'idle')
+        self.assertEqual(task['status'],'running')
+
     def test_restart_closes_pending_display_feedback(self):
         self.finish()
         self.registry.native_event(self.ident,{'kind':'display-prompt','text':'调整曲线'})

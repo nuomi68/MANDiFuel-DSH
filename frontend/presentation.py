@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from rendering import validate_rendering,merge_rendering,show_scale_controls,CAPABILITIES,PALETTES
+from rendering import validate_rendering,merge_rendering,apply_render_preset,show_scale_controls,CAPABILITIES,PALETTES
 from agent_panel import validate_parameter,program_parameters,parameter_state,check_program_values,validate_view_state
 from adaptive_ui import validate_ui,validate_ui_delivery,ui_parameters,load_dataset,link_case_rows,CATALOG
 
@@ -171,7 +171,7 @@ def validate_delivery(config, views, preferred, previous=None, workspace=None, s
     for key in ['field','compareField']:
         if key in bound_options and bound_options[key] not in active_fields:raise ValueError('显示选项引用了当前视图不存在的字段')
     if bound_options.get('compare') and len(active_fields)<2:raise ValueError('当前视图没有可比较的多个字段')
-    if (bound_options.get('revolve') or 'revolveAngle' in bound_options) and not (active.get('shape')=='mesh' and (active.get('dimensionality')==2 or active.get('reconstruction',{}).get('sourceDimension')==2)):raise ValueError('旋转显示需要二维轴对称网格')
+    if (bound_options.get('revolve') or 'revolveAngle' in bound_options) and not (active.get('shape')=='mesh' and (active.get('dimensionality')==2 or active.get('dimensionality')==1 and active.get('wedgeGeometry') or active.get('reconstruction',{}).get('sourceDimension') in (1,2))):raise ValueError('旋转显示需要有轴对称依据的网格')
     if bound_options.get('displayMode')=='slice' and (active.get('shape')!='mesh' or active.get('supportsSlice') is False):raise ValueError('当前视图没有内部切片拓扑，请使用原始网格视图')
     if bound_options.get('extrema') and not active.get('supportsExtrema'):raise ValueError('极值标注需要真实单元中心，请重新导出已有结果')
     for annotation in program.get('annotations',[]):
@@ -219,44 +219,45 @@ def requested_delivery(request):
     return req
 
 
-def saved_case_facts(work,case):
+def execution_receipt(case):
+    receipt={};receipt_path=case/'.mandifuel-execution.json'
+    if receipt_path.is_file() and not receipt_path.is_symlink() and receipt_path.stat().st_size<=65536:
+        try:
+            raw=json.loads(receipt_path.read_text());receipt={k:raw[k] for k in ('status','exit_code','final_time','terminal_marker','solver_steps') if k in raw}
+        except (ValueError,OSError):pass
+    return receipt
+
+
+def saved_case_facts(work,case,budget=None):
+    from workspace_watch import ScanBudget
+    budget=budget or ScanBudget()
     mesh=case/'constant/polyMesh';ready=all((mesh/n).is_file() for n in ('points','faces','owner','neighbour'))
     times=[]
-    for d in case.iterdir():
-        if not d.is_dir() or d.is_symlink():continue
+    for entry in budget.entries(case):
+        if not entry.is_dir(follow_symlinks=False):continue
+        d=Path(entry.path)
         try:v=float(d.name)
         except ValueError:continue
         if math.isfinite(v) and v>0:times.append((v,d))
     latest=max(times,key=lambda t:t[0])[1] if times else None
     fields=[];signature=[]
     if latest:
-        for p in sorted(latest.iterdir()):
+        for p in sorted(Path(e.path) for e in budget.entries(latest)):
             if p.is_file() and not p.is_symlink() and re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*',p.name):
                 fields.append(p.name);s=p.stat();signature.append([p.name,s.st_mtime_ns,s.st_size])
     meshstamp=[]
     if ready:
         for name in ('points','faces','owner','neighbour'):
             s=(mesh/name).stat();meshstamp.append([s.st_size,s.st_mtime_ns])
-    receipt={};receipt_path=case/'.mandifuel-execution.json'
-    if receipt_path.is_file() and not receipt_path.is_symlink() and receipt_path.stat().st_size<=65536:
-        try:
-            raw=json.loads(receipt_path.read_text());receipt={k:raw[k] for k in ('status','exit_code','final_time','terminal_marker') if k in raw}
-        except (ValueError,OSError):pass
+    receipt=execution_receipt(case)
     return {'caseRoot':str(case.relative_to(work)), 'meshReady':ready,'latestTime':latest.name if latest else None,'fields':fields,'signature':signature,'meshSignature':meshstamp,'execution':receipt}
 
 
 def case_facts(work):
-    cases=[]
-    for base,dirs,files in os.walk(work,followlinks=False):
-        rel=Path(base).relative_to(work)
-        dirs[:]=[d for d in dirs if d not in {'delivery','.git','sources','source-case','reference-case','node_modules','__pycache__'} and not (Path(base)/d).is_symlink()]
-        if len(rel.parts)>5:dirs[:]=[];continue
-        if 'system' not in dirs or 'constant' not in dirs:continue
-        case=Path(base)
-        if not (case/'system/controlDict').is_file():continue
-        cases.append(saved_case_facts(work,case))
-        dirs[:]=[d for d in dirs if d not in {'system','constant','0'} and not re.fullmatch(r'[0-9.eE+-]+',d)]
-        if len(cases)>=20:break
+    from workspace_watch import ScanBudget,case_directories
+    from itertools import islice
+    budget=ScanBudget()
+    cases=[saved_case_facts(work,case,budget) for case in islice(case_directories(work,budget),20)]
     return cases
 
 
@@ -284,19 +285,30 @@ class Dashboard:
     def __init__(self,registry):
         self.registry=registry;self.stop=threading.Event();self.previews={};self.field_cache={};self.preview_locks={};self.observations={};self.watch_errors={};from workspace_watch import WorkspaceWatcher;from artifact_queue import ArtifactQueue;self.watcher=WorkspaceWatcher();self.artifacts=ArtifactQueue(self.render_artifacts);self.thread=threading.Thread(target=self.poll,name='presentation-files',daemon=True);self.thread.start()
     def poll(self):
+        next_check={}
         while not self.stop.wait(1):
             live=[]
             with self.registry.lock:
-                for job in list(self.registry.jobs.values()):
+                jobs=list(self.registry.jobs.values())
+            for job in jobs:
+                with self.registry.lock:
                     # A stopped/completed solve can receive new postprocessing
                     # deliveries. Watching files must not depend on agent state.
                     if job['meta'].get('draft'):continue
-                    self.current_scan={'taskId':job['meta']['id'],'phase':'import','started':time.monotonic()}
-                    before=(job['meta'].get('modelVersion',0),job['meta'].get('importError'),job['meta'].get('presentationVersion',0),job['meta'].get('deliveryVersion',0))
+                    meta=job['meta'];ident=meta['id'];now=time.monotonic()
+                    version=(meta.get('status'),meta.get('promptRevision'),meta.get('displayPromptRevision'),
+                             meta.get('modelVersion'),meta.get('deliveryVersion'),meta.get('presentationVersion'))
+                    previous,due=next_check.get(ident,(None,0))
+                    if previous==version and now<due:continue
+                    self.current_scan={'taskId':ident,'phase':'import','started':now}
+                    before=(meta.get('modelVersion'),meta.get('importError'),meta.get('presentationVersion'),meta.get('deliveryVersion'))
                     self.registry._import(job,missing_ok=True)
-                    after=(job['meta'].get('modelVersion',0),job['meta'].get('importError'),job['meta'].get('presentationVersion',0),job['meta'].get('deliveryVersion',0))
+                    after=(meta.get('modelVersion'),meta.get('importError'),meta.get('presentationVersion'),meta.get('deliveryVersion'))
                     if before!=after:self.registry._save(job);self.registry._emit(job,'state',self.registry.public(job))
-                    live.append(job['meta']['id'])
+                    live.append(ident)
+                    idle=meta.get('status') in {'completed','stopped','failed','interrupted'}
+                    interval=60 if idle and ident in self.watcher.accepted else 3
+                    next_check[ident]=(version,now+interval)
             # File delivery and raw saved-output previews do not wait for the
             # presentation agent, a browser acknowledgement, or the final turn.
             for ident in live:
@@ -305,8 +317,14 @@ class Dashboard:
                     observation=self.watch_files(ident,render=False)
                     self.watch_errors.pop(ident,None)
                     if observation:self.artifacts.submit(ident,priority=not self.registry.jobs[ident]['meta'].get('modelVersion'))
+                    elif self.watcher.pending.get(ident,(None,))[0]!=self.watcher.accepted.get(ident):
+                        next_check[ident]=(next_check[ident][0],time.monotonic()+2)
                 except Exception as error:
-                    self.watcher.accepted.pop(ident,None);self.watch_errors[ident]=str(error)[:500]
+                    from workspace_watch import ScanLimit
+                    if isinstance(error,ScanLimit):
+                        next_check[ident]=(next_check[ident][0],time.monotonic()+120)
+                    else:self.watcher.accepted.pop(ident,None)
+                    self.watch_errors[ident]=str(error)[:500]
             self.current_scan=None
     def watch_files(self,ident,render=True):
         r=self.registry
@@ -366,7 +384,8 @@ class Dashboard:
         cache_key=(ident,meta.get('modelVersion',0),view,time)
         if cache_key not in self.field_cache:
             try:
-                frames=self.registry.fields(ident,view).get('frames',[])
+                job=self.registry._job(ident)
+                frames=self.registry._view_bundle(job,view)['data'].get('frames',[])
                 if not frames:return []
                 frame=min(frames,key=lambda f:abs(f['time']-time)) if isinstance(time,(int,float)) else frames[-1]
                 stats=[]
@@ -385,7 +404,14 @@ class Dashboard:
             job=r._job(ident);m=copy.deepcopy(job['meta']);work=job['workspace'];task=r.public(job)
             current=m.get('viewerState',{});view=current.get('view') or task.get('defaultView')
             field_facts=self.field_facts(ident,m,view)
-        cases=[] if m.get('study') else case_facts(work)
+        inventory=getattr(self,'observations',{}).get(ident)
+        # A page read consumes only the watcher's committed inventory. Legacy
+        # tasks already persist a short case index in their task metadata.
+        if m.get('study'):cases=[]
+        elif inventory is not None:
+            cases=[{k:v for k,v in row.items() if k!='inputs'} for row in inventory['cases'][:20]]
+        else:
+            cases=[dict(e) for e in m.get('workspaceWatch',{}).get('events',[]) if e.get('kind')=='case'][:20]
         from field_catalog import saved_field_catalog
         for case in cases[:8]:
             if case['latestTime']:case['fieldCatalog']=saved_field_catalog(work/case['caseRoot'],case['latestTime'],case['fields'])
@@ -449,7 +475,7 @@ class Dashboard:
                                 if len(json.dumps(item))<=1600 and len(json.dumps({**context,key:item}))<=4000:context[key]=item
                         record_files.append({'file':spec['path'],'rowsPath':rows_path,'count':len(rows),'sample':sample,'context':context,**({'omittedFields':sorted(omitted)} if omitted else {})})
                 except (ValueError,OSError):continue
-        observed={'studyVersion':m.get('studyVersion',0),'status':status,'stage':stage,'cases':cases,'promptRevision':m.get('promptRevision',0),'displayPromptRevision':m.get('displayPromptRevision',0),'workspaceRevision':m.get('workspaceWatch',{}).get('revision',0),'evidenceRevision':m.get('evidence',{}).get('revision')}
+        observed={'studyVersion':m.get('studyVersion',0),'status':status,'stage':stage,'cases':cases,'promptRevision':m.get('promptRevision',0),'displayPromptRevision':m.get('displayPromptRevision',0),'workspaceRevision':m.get('workspaceWatch',{}).get('revision',0)}
         from calculator_api import published_views
         applications=published_views(work,task.get('views',[]))
         if applications:observed['applicationViews']=applications
@@ -460,25 +486,22 @@ class Dashboard:
         if m.get('study'):visible_views=sorted(visible_views,key=lambda v:(v['id']!=view,v['id']!=task.get('defaultView')))[:2]
         from workspace_watch import history_facts
         workspace_history=history_facts(work,m.get('workspaceWatch',{}).get('events',[]))
-        images=[]
-        for base,dirs,names in os.walk(work,followlinks=False):
-            rel=Path(base).relative_to(work);dirs[:]=[d for d in dirs if d not in {'cases','source-case','sources','.git','node_modules','__pycache__'} and not (Path(base)/d).is_symlink()] if len(rel.parts)<3 else []
-            for name in sorted(names):
-                p=Path(base)/name
-                if len(images)<12 and p.suffix.lower() in {'.png','.jpg','.jpeg','.webp'} and not p.is_symlink() and 0<p.stat().st_size<=10*1024*1024:images.append({'file':str(p.relative_to(work)),'bytes':p.stat().st_size})
+        # The workspace watcher indexes deliverables independently of page reads.
+        # Never traverse solver time directories to discover a report image.
+        images=[{'file':f['path'],'bytes':f['bytes']} for f in m.get('files',[])
+                if f['path'].lower().endswith(('.png','.jpg','.jpeg','.webp'))
+                and 0<f.get('bytes',0)<=10*1024*1024][:12]
         documents=[f['path'] for f in m.get('files',[]) if f['path'].lower().endswith('.md')]
-        return {'applicationViews':applications,'availableDocuments':documents,'observer':self.health(),'workspaceHistory':workspace_history,'revision':revision,'dataRevision':data_revision,'presenter':m.get('presenter',{}),'task':{'title':m['title'],'request':m.get('latestPrompt') or m['prompt'],'latestRequest':latest_request(m),'displayOnly':bool(m.get('latestDisplayPrompt')),'status':status},'stage':stage,'summary':summary,'recentActions':actions,'cases':cases,'presentation':m.get('presentation',{}),'viewerState':m.get('viewerState',{}),'fieldFacts':field_facts,'deliveryRequirements':requested_delivery(latest_request(m)),'study':task.get('study'),'studyFile':'delivery/study.json' if (work/'delivery/study.json').is_file() else None,'studyVariables':{'parameters':m['study']['parameters'],'responses':m['study']['responses']} if m.get('study') else None,'viewCount':len(task.get('views',[])),'views':visible_views,'capabilities':list(CONTROL_SPECS),'renderingCapabilities':CAPABILITIES,'uiCapabilities':CATALOG,'uiState':m.get('uiState',{}),'deliveryFiles':m.get('files',[])[:40],'availableTables':tables,'availableReports':reports,'availableImages':images,'availableRecords':record_files[:8],'workspaceChanges':m.get('workspaceWatch',{}),'studyRuns':[run for run in m.get('study',{}).get('runs',[]) if run.get('caseRoot')][:20]}
+        has_content=bool(cases or visible_views or task.get('study') or tables or record_files or reports or images or documents)
+        current_artifacts=[m.get('workspaceWatch',{}).get('revision',0),m.get('modelVersion',0),m.get('studyVersion',0),m.get('deliveryVersion',0)]
+        new_content=m.get('promptRevision',0)<=1 or current_artifacts!=m.get('promptArtifactVersion')
+        return {'hasDisplayContent':has_content,'layoutRequest':task.get('layoutRequest'),'automaticPresentation':has_content and new_content,'applicationViews':applications,'availableDocuments':documents,'observer':self.health(),'workspaceHistory':workspace_history,'revision':revision,'dataRevision':data_revision,'presenter':m.get('presenter',{}),'task':{'title':m['title'],'request':m.get('latestPrompt') or m['prompt'],'latestRequest':latest_request(m),'displayOnly':bool(m.get('latestDisplayPrompt')),'status':status},'stage':stage,'summary':summary,'recentActions':actions,'cases':cases,'presentation':task.get('presentation',{}),'viewerState':m.get('viewerState',{}),'fieldFacts':field_facts,'deliveryRequirements':requested_delivery(latest_request(m)),'study':task.get('study'),'studyFile':'delivery/study.json' if (work/'delivery/study.json').is_file() else None,'studyVariables':{'parameters':m['study']['parameters'],'responses':m['study']['responses']} if m.get('study') else None,'viewCount':len(task.get('views',[])),'views':visible_views,'capabilities':list(CONTROL_SPECS),'renderingCapabilities':CAPABILITIES,'uiCapabilities':CATALOG,'uiState':m.get('uiState',{}),'deliveryFiles':m.get('files',[])[:40],'availableTables':tables,'availableReports':reports,'availableImages':images,'availableRecords':record_files[:8],'workspaceChanges':m.get('workspaceWatch',{}),'studyRuns':[run for run in m.get('study',{}).get('runs',[]) if run.get('caseRoot')][:20]}
     def publish(self,ident,update,*,expected_frontend_revision=None):
         # Export only existing case data. No shell or solver capability is provided.
         r=self.registry;config=validate_presentation(update)
         if 'ui' in config:
             from ui_policy import clean_document
             config['ui'],_=clean_document(config['ui'])
-            from adaptive_ui import walk_ui
-            requested={i for node in walk_ui(config['ui']) for i in node.get('evidence',[])+node.get('claims',[])}
-            if requested:
-                known={q['id'] for q in r.evidence.index(ident)['claims']}
-                if requested-known:raise ValueError('引用了当前任务不存在的核查结论；请先 ui_inspect(target="evidence")')
         with r.lock:job=r._job(ident);work=job['workspace'];title=job['meta']['title']
         if config.get('progress'):
             req=requested_delivery(latest_request(job['meta']))
@@ -526,6 +549,9 @@ class Dashboard:
                 if removed:config['ui']=cleaned
             preferred=config.get('viewState',{}).get('view') or update.get('defaultView') or (outputs[-1]['id'] if outputs else m.get('viewerState',{}).get('view')) or m.get('defaultView')
             if preferred not in candidate and 'view' not in config.get('viewState',{}):preferred=m.get('defaultView')
+            if 'ui' in config:
+                from ui_policy import check_result_copy
+                check_result_copy(config['ui'],m.get('presentation',{}).get('ui'))
             validate_delivery(config,candidate,preferred,m.get('presentation',{}),work,m.get('study'))
             for target,final in pending:target.replace(final)
             if outputs or 'defaultView' in update or 'study' in update or config.get('ui',{} ) and config['ui'].get('datasets'):
@@ -571,8 +597,10 @@ class Dashboard:
             if values is not None:
                 config['parameterValues']=values;presentation['parameterRevision']=presentation.get('parameterRevision',0)+1
             if 'rendering' in config:
-                config['rendering']=merge_rendering(presentation.get('rendering'),config['rendering'])
-                presentation['renderingRevision']=presentation.get('renderingRevision',0)+1
+                config['rendering']=apply_render_preset(presentation,config['rendering'])
+            if 'controls' in config and 'rendering' not in config and 'tuningControls' in presentation:
+                declared={row['id'] for row in config['controls']}
+                presentation['tuningControls']=[k for k in presentation['tuningControls'] if k in declared]
             presentation.update(config)
             if presentation!=m.get('presentation',{}):m['presentation']=presentation;m['presentationVersion']=m.get('presentationVersion',0)+1
             r._save(job);r._emit(job,'state',r.public(job))

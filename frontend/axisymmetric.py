@@ -21,6 +21,51 @@ def face_normal(points, face):
     return normal
 
 
+def wedge_planes(points, faces, wedges):
+    """Collect coplanar boundary patches across material regions."""
+    planes = []
+    extent = max(max(p[k] for p in points)-min(p[k] for p in points) for k in range(3))
+    for patch, _ in wedges:
+        for j in range(patch.start_face, patch.start_face + patch.n_faces):
+            face = faces[j]
+            normal = face_normal(points, face)
+            length = math.hypot(*normal)
+            if not length:
+                continue
+            unit = [v/length for v in normal]
+            # Reconstruction rotates about a coordinate axis through the origin.
+            if any(abs(sum(points[idx][k]*unit[k] for k in range(3))) > extent*1e-7 for idx in face):
+                return []
+            for vector, indices in planes:
+                if math.hypot(*cross(unit, vector)) < 1e-6:
+                    indices.append(j)
+                    break
+            else:
+                planes.append((unit, [j]))
+                if len(planes) > 2:
+                    return []
+    return planes
+
+
+def wedge_end_view(points, faces, wedges):
+    """End-on camera and included angle measured from the solver boundary planes."""
+    return plane_view(wedge_planes(points, faces, wedges))
+
+
+def plane_view(planes):
+    if len(planes) != 2:
+        return None
+    normals = [normal for normal, _ in planes]
+    direction = cross(*normals)
+    sine = math.hypot(*direction)
+    axis = max(range(3), key=lambda k: abs(direction[k]))
+    if sine < 1e-8 or abs(direction[axis]) < .999999 * sine:
+        return None
+    cosine = abs(sum(a*b for a, b in zip(*normals)))
+    return {'axis': 'xyz'[axis], 'endView': ('yz', 'xz', 'xy')[axis],
+            'openingDegrees': math.degrees(math.atan2(sine, cosine))}
+
+
 def dimensionality(points, faces, patches):
     extent=max(max(p[k] for p in points)-min(p[k] for p in points) for k in range(3))
     axes=set();wedge=[]
@@ -41,24 +86,18 @@ def revolve_mesh(points, faces, owners, patches, centres, *, axis='z', angle=270
     if isinstance(angle,bool) or not isinstance(angle,(int,float)) or not math.isfinite(angle) or not 0<angle<=360:
         raise ValueError('旋转展开角度必须在 0–360 度之间')
     dimension,_,wedges=dimensionality(points,faces,patches)
-    if dimension!=2 or len(wedges)!=2:
-        raise ValueError('旋转重建需要二维轴对称 wedge 网格；普通二维平面和一维径向网格不能套用')
+    planes=wedge_planes(points,faces,wedges)
+    geometry=plane_view(planes)
+    if dimension not in (1,2) or not geometry:
+        raise ValueError('旋转重建需要可确认旋转轴的 wedge 边界')
+    if geometry['axis']!=axis:
+        raise ValueError('指定旋转轴与 wedge 截面不相容')
     axis_index='xyz'.index(axis);radial=[k for k in range(3) if k!=axis_index]
-    # Check the actual wedge plane normals against the requested axis.
-    normals=[]
-    for patch,_ in wedges:
-        ns=[face_normal(points,faces[j]) for j in range(patch.start_face,patch.start_face+patch.n_faces)]
-        normal=[sum(n[k] for n in ns) for k in range(3)];size=math.hypot(*normal)
-        if not size or abs(normal[axis_index])/size>1e-4:raise ValueError('指定旋转轴与 wedge 截面不相容')
-        normals.append(normal)
-    axis_direction=cross(*normals)
-    if math.hypot(*axis_direction)==0 or abs(axis_direction[axis_index])/math.hypot(*axis_direction)<.999:
-        raise ValueError('无法从 wedge 边界确认指定轴的轴对称几何')
     extent=max(max(p[k] for p in points)-min(p[k] for p in points) for k in range(3));tol=max(extent*1e-8,1e-15)
     def rz(p):return math.hypot(*(p[k] for k in radial)),p[axis_index]
     def key(p):return tuple(round(v/tol) for v in p)
-    patch=wedges[0][0];polygons=[];edges={};labels=set()
-    for j in range(patch.start_face,patch.start_face+patch.n_faces):
+    polygons=[];edges={};labels=set()
+    for j in planes[0][1]:
         polygon=[]
         for vertex in faces[j]:
             p=rz(points[vertex])
@@ -69,7 +108,7 @@ def revolve_mesh(points, faces, owners, patches, centres, *, axis='z', angle=270
         for a,b in zip(polygon,polygon[1:]+polygon[:1]):
             edge=tuple(sorted((key(a),key(b))))
             edges.setdefault(edge,[]).append((a,b,cell))
-    if labels!=set(range(len(centres))):raise ValueError('wedge 截面未覆盖全部真实单元，无法完整映射场值')
+    if len(polygons)!=len(centres) or labels!=set(range(len(centres))):raise ValueError('wedge 截面未覆盖全部真实单元，无法完整映射场值')
     if any(len(v)>2 for v in edges.values()):raise ValueError('截面存在重叠或非流形边，无法旋转重建')
     start=360-angle;steps=max(1,math.ceil(angle/5));phis=[math.radians(start+angle*j/steps) for j in range(steps+1)]
     out=[];triangles=[];cells=[];vertices={}
@@ -97,6 +136,6 @@ def revolve_mesh(points, faces, owners, patches, centres, *, axis='z', angle=270
     # Positions on a cut plane represent actual meridional cell centres; every
     # azimuth has the same value by the axisymmetric model assumption.
     marker_centres=[xyz(rz(p),phis[-1]) for p in centres]
-    reconstruction={'type':'axisymmetric-revolve','axis':axis,'angle':angle,'startAngle':start,'sourceDimension':2}
+    reconstruction={'type':'axisymmetric-revolve','axis':axis,'angle':angle,'startAngle':start,'sourceDimension':dimension}
     return {'points':out,'triangles':triangles,'cells':cells,'cellCenters':marker_centres,
             'dimensionality':2,'preferredView':'3d','reconstruction':reconstruction}

@@ -188,41 +188,31 @@ class EvidenceServiceTests(unittest.TestCase):
         shutil.rmtree(mesh.parent);self.assertEqual(before,service.case_signature(self.work,rows))
     def test_service_runs_without_agent_and_keeps_cache_outside_solver_workspace(self):
         self.cesium();registry=TaskRegistry(self.work/'tasks')
+        from evidence import EvidenceService
+        service=EvidenceService(registry)
         try:
             prepared=registry.prepare('普通终端求解');ident=prepared['task']['id'];work=Path(prepared['workspace']);shutil.copytree(self.case,work/'case')
             original={str(p.relative_to(work)):hashlib.sha256(p.read_bytes()).hexdigest() for p in work.rglob('*') if p.is_file()}
-            registry.evidence.scan(ident,force=True)
+            service.scan(ident,force=True)
             end=time.monotonic()+8
             while time.monotonic()<end:
-                index=registry.evidence.index(ident)
+                index=service.index(ident)
                 if index['claims'] and index['state']=='ready':break
                 time.sleep(.05)
             self.assertTrue(index['claims']);self.assertEqual(index['state'],'ready')
-            q=next(q for q in index['claims'] if q['key']=='cesium.inventory');detail=registry.evidence.index(ident,q['id']);self.assertTrue(detail['sources'])
-            source=next(s for s in detail['sources'] if s['path'].endswith('/1/Cs'));preview=registry.evidence.index(ident,q['id'],source['id']);self.assertFalse(preview['changed'])
-            with self.assertRaises(ValueError):registry.evidence.index(ident,'ev-'+'f'*20)
+            q=next(q for q in index['claims'] if q['key']=='cesium.inventory');detail=service.index(ident,q['id']);self.assertTrue(detail['sources'])
+            source=next(s for s in detail['sources'] if s['path'].endswith('/1/Cs'));preview=service.index(ident,q['id'],source['id']);self.assertFalse(preview['changed'])
+            with self.assertRaises(ValueError):service.index(ident,'ev-'+'f'*20)
             self.assertTrue((work.parent/'evidence.json').exists());self.assertFalse((work/'evidence.json').exists())
             self.assertEqual({str(p.relative_to(work)):hashlib.sha256(p.read_bytes()).hexdigest() for p in work.rglob('*') if p.is_file()},original)
-            p=work/'case/1/Cs';p.write_text(p.read_text()+'\n// newer\n');stale=registry.evidence.index(ident,q['id']);self.assertEqual(stale['claim']['status'],'stale')
-            changed=registry.evidence.index(ident,q['id'],source['id']);self.assertTrue(changed['changed']);self.assertEqual(registry.snapshot(ident)['task']['status'],'queued')
-        finally:registry.close()
-    def test_agent_references_are_bound_to_real_claims_and_cannot_override_values(self):
+            p=work/'case/1/Cs';p.write_text(p.read_text()+'\n// newer\n');stale=service.index(ident,q['id']);self.assertEqual(stale['claim']['status'],'stale')
+            changed=service.index(ident,q['id'],source['id']);self.assertTrue(changed['changed']);self.assertEqual(registry.snapshot(ident)['task']['status'],'queued')
+        finally:service.close();registry.close()
+    def test_retired_evidence_components_are_rejected(self):
         from adaptive_ui import validate_ui
-        validate_ui({'version':1,'root':{'id':'summary','type':'evidence','claims':['ev-'+'a'*20]}})
-        for node in [
-            {'id':'bad','type':'text','text':'结论','evidence':[{}]},
-            {'id':'bad','type':'evidence','claims':['ev-'+'a'*20],'value':98},
-            {'id':'bad','type':'evidence','claims':['missing']},
-        ]:
+        for node in [{'id':'summary','type':'evidence','claims':['ev-'+'a'*20]},
+                     {'id':'note','type':'text','text':'说明','evidence':['ev-'+'a'*20]}]:
             with self.assertRaises(ValueError):validate_ui({'version':1,'root':node})
-        registry=TaskRegistry(self.work/'tasks')
-        try:
-            ident=registry.prepare('独立计算')['task']['id']
-            with self.assertRaisesRegex(ValueError,'不存在的核查'):
-                registry.dashboard.publish(ident,{'ui':{'version':1,'root':{'id':'summary','type':'text','text':'结论','evidence':['ev-'+'a'*20]}}})
-            from frontend_session import snapshot
-            self.assertEqual(snapshot(registry.dashboard,ident,'evidence')['evidence']['claims'],[])
-        finally:registry.close()
 
 
 if __name__=='__main__':unittest.main()

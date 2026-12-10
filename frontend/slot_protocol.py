@@ -15,7 +15,6 @@ def frontend_revision(meta):
     state={k:meta.get(k) for k in ('presentationVersion','workspaceRevision','promptRevision','displayPromptRevision','defaultView','modelVersion')}
     state['workspaceWatch']=meta.get('workspaceWatch',{}).get('revision')
     state['parameters']=meta.get('presentation',{}).get('parameterValues',{})
-    state['evidence']=meta.get('evidence',{}).get('revision')
     state['viewer']=meta.get('viewerState',{})
     state['browserParameters']=meta.get('uiState',{}).get('parameters',{})
     state['pickedPoint']=meta.get('uiState',{}).get('pickedPoint')

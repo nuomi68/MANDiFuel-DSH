@@ -8,7 +8,7 @@ import math
 import re
 import sys
 from types import SimpleNamespace
-from axisymmetric import dimensionality, revolve_mesh
+from axisymmetric import dimensionality, revolve_mesh, wedge_end_view
 from source_metadata import case_time_unit
 
 REPO=Path(__file__).resolve().parents[1]
@@ -54,7 +54,7 @@ def mesh_data(case, time='latest'):
         if i<len(neighbours):edges[neighbours[i]].update(face_edges);cell_faces[neighbours[i]].append(face)
         else:
             for j in range(1,len(face)-1):triangles.extend((face[0],face[j],face[j+1]));cells.append(owners[i])
-    dimension,view,_=dimensionality(points,faces,display_patches(paths['boundary']) if paths.get('boundary') else [])
+    dimension,view,wedges=dimensionality(points,faces,display_patches(paths['boundary']) if paths.get('boundary') else [])
     nonconvex=[]
     extent=max(max(p[j] for p in points)-min(p[j] for p in points) for j in range(3));tol=max(extent,1e-15)*1e-7
     for cell,fs in enumerate(cell_faces):
@@ -65,6 +65,9 @@ def mesh_data(case, time='latest'):
             distances=[sum((points[i][j]-a[j])*normal[j] for j in range(3))/length for i in vertices.difference(face)]
             if distances and min(distances)<-tol and max(distances)>tol:nonconvex.append(cell);break
     mesh={'points':points,'triangles':triangles,'cells':cells,'cellEdges':[[i for edge in sorted(cell) for i in edge] for cell in edges],'dimensionality':dimension,'preferredView':view,'nonConvexCells':nonconvex}
+    wedge = wedge_end_view(points, faces, wedges) if dimension in (1, 2) and wedges else None
+    if wedge:
+        mesh['wedgeGeometry'] = wedge
     signature=hashlib.sha256(b''.join(paths[k].read_bytes() for k in ('points','faces','owner','neighbour'))).hexdigest()[:20]
     return mesh,count,signature
 
@@ -109,8 +112,7 @@ def export_case(case, output, *, title='OFFBEAT 结果', selectors=None, time='l
         name,_,component=selector.partition(':');component=component or 'value'
         if name not in catalog:raise ValueError(f'字段不可用: {name}')
         choices.append((selector.replace(':','_'),name,component))
-    time_sets=[set(result_api.list_times(case,name)) for _,name,_ in choices]
-    times=sorted(set.intersection(*time_sets),key=float)
+    times=list(result_api.common_field_times(case, [name for _,name,_ in choices]))
     if time=='latest':times=times[-1:]
     elif time!='all':
         requested=str(time).split(',')
@@ -123,6 +125,7 @@ def export_case(case, output, *, title='OFFBEAT 结果', selectors=None, time='l
         try:cs_source=inventory_signature(case,times)[0]
         except (ValueError,OSError):pass  # A concentration field can still be displayed independently.
     meshes={};frames=[];bounds={key:[math.inf,-math.inf] for key,_,_ in choices};radial=None;count=None
+    checked_geometry=set()
     for t in times:
         cache={};parsed={}
         primary=next(((name,'principal_max') for _,name,c in choices if c=='principal_max'),None)
@@ -169,6 +172,19 @@ def export_case(case, output, *, title='OFFBEAT 结果', selectors=None, time='l
             frame={'time':float(t),'fields':values,'mesh':digest}
             r=list(range(count))
         else:
+            if shape in {'shell','sphere'}:
+                primitive=result_api.describe_mesh(case,time=t)['primitive_sources']
+                signature=tuple(sorted(primitive.items()))
+                if signature not in checked_geometry and primitive.get('boundary'):
+                    patches=display_patches(case/primitive['boundary'])
+                    if any(p.patch_type=='empty' for p in patches) and any(p.patch_type=='wedge' for p in patches):
+                        points=foam.parse_points(case/primitive['points'])
+                        points=[[float(v) for v in p] for p in points]
+                        faces=foam.parse_faces(case/primitive['faces'])
+                        dim,_,wedges=dimensionality(points,faces,patches)
+                        if dim==1 and wedge_end_view(points,faces,wedges):
+                            raise ValueError('原始网格是柱坐标径向截面，球形几何与边界不符。请用 shape=mesh 保留单元与中心孔，或选择经网格验证的旋转重建。')
+                    checked_geometry.add(signature)
             if radius is None or radius<=0:raise ValueError('对称重建需要 --radius，所有几何尺寸使用米')
             if shape=='rod' and (length is None or length<=0):raise ValueError('燃料棒需要 --length')
             r=[math.hypot(p[0],p[1]) if shape=='rod' else math.sqrt(sum(v*v for v in p)) for p in coords]
@@ -204,9 +220,16 @@ def export_case(case, output, *, title='OFFBEAT 结果', selectors=None, time='l
     if native:
         first_mesh=next(iter(meshes.values()));meta['dimensionality']=first_mesh['dimensionality'];meta['preferredView']=first_mesh['preferredView'];meta['supportsSlice']=shape=='mesh'
         meta['coordinateBounds']={'min':[min(p[i] for p in first_mesh['points']) for i in range(3)],'max':[max(p[i] for p in first_mesh['points']) for i in range(3)],'unit':'m','time':frames[0]['time']}
+        if first_mesh.get('wedgeGeometry'):
+            wedge = first_mesh['wedgeGeometry']
+            meta['wedgeGeometry'] = wedge
+            meta['parameters'].append(['原始楔形总开角', f"{wedge['openingDegrees']:.4g}°"])
         if shape=='revolve':meta['reconstruction']=first_mesh['reconstruction']
     if radial_bands is not None:meta['radialBands']=radial_bands
     bundle={'schema':'mandifuel.viewer/v1','caseRoot':str(case),'task':meta,'data':{'r':radial,'frames':frames,'series':True,'meshes':meshes}}
+    from display_evidence import saved_timeline
+    coverage=saved_timeline(case,variables,frames)
+    if coverage is not None:bundle['data']['timeCoverage']=coverage
     output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(bundle,ensure_ascii=False,allow_nan=False,separators=(',',':')))
     inputs=[]
     for folder in ('0','constant','system'):
@@ -223,6 +246,8 @@ def export_mesh(case, output, *, title='计算网格', time='latest', write_hand
     case=Path(case).resolve();output=Path(output).resolve()
     mesh,count,_=mesh_data(case,time)
     bundle={'schema':'mandifuel.mesh/v1','caseRoot':str(case),'task':{'title':title,'shape':'mesh','geometry':'网格预览','cells':count,'radius':1,'innerRadius':0,'fields':[],'parameters':[],'dimensionality':mesh['dimensionality'],'preferredView':mesh['preferredView']},'data':{'kind':'mesh','mesh':mesh}}
+    if mesh.get('wedgeGeometry'):
+        bundle['task']['wedgeGeometry']=mesh['wedgeGeometry']
     output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(bundle,ensure_ascii=False,allow_nan=False,separators=(',',':')))
     if write_handoff:(output.parent/'workbench.json').write_text(json.dumps({'schema':'mandifuel.handoff/v1','viewer':str(output)},ensure_ascii=False))
     return {'viewer':str(output),'cells':count,'kind':'mesh'}

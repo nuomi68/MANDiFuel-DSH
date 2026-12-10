@@ -72,6 +72,23 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
    if(state.settled){if(facts.dataRevision===state.settledDataRevision||facts.dataRevision===undefined&&facts.revision===state.revision)return;state.settled=false;state.uiRepairAttempts=0;state.awaitingUI=null;state.awaitingView=null;}
    const request=facts.task.latestRequest||facts.task.request||'';
    if(state.lastRequest!==request){state.lastRequest=request;state.uiRepairAttempts=0;state.awaitingUI=null;state.awaitingView=null;state.awaitingFrontend=null;}
+   const card=facts.layoutRequest;
+   if(card&&displayRequestRevision===card.revision&&facts.hasDisplayContent===false){
+    state.settled=true;state.settledDataRevision=facts.dataRevision;
+    if(['completed','failed','stopped','interrupted'].includes(facts.task.status)){
+     await publishState(id,{state:'error',message:'本任务还没有可调整的结果。'});
+    }else{
+     await publishState(id,{state:'waiting',waitingForData:true,message:'等待计算数据'});
+    }
+    return;
+   }
+   if(facts.automaticPresentation===false&&!facts.task.displayOnly&&!state.displayRequest){
+    // Leave the current layout intact until this turn produces displayable results.
+    state.revision=facts.revision;state.settled=true;state.settledDataRevision=facts.dataRevision;
+    state.awaitingFrontend=null;state.awaitingUI=null;state.awaitingView=null;
+    if(facts.presenter?.state&&facts.presenter.state!=='idle')await publishState(id,{state:'idle',message:''});
+    return;
+   }
    if(state.awaitingFrontend){
     const pending=state.awaitingFrontend,page=await call(`/api/tasks/${id}/frontend?target=page`),status=renderConfirmation(page,pending);
     if(superseded())return;
@@ -142,7 +159,11 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
    };
    const session=toolMode?{closed:false,request,reportActivity,cancel:()=>controller.abort(new Error('新的用户请求已替代当前前端操作'))}:null;state.toolSession=session;
    if(toolMode)owners.set(String(parent.agent.id),state);
-   const prompt=toolMode?{request,requestKind:facts.task.displayOnly||state.displayRequest?'display-edit':'results',calculationRequest:facts.task.request,trigger:facts.stage,comparisonReview:comparisonReview(facts),skill:SKILL,currentPage:await call(`/api/tasks/${id}/frontend?target=page`),validationFeedback:state.feedback||null}:{...facts,validationFeedback:state.feedback||null,rejectedUpdate:state.rejectedUpdate||null};
+   const prompt=toolMode?{request,requestKind:facts.task.displayOnly||state.displayRequest?'display-edit':'results',calculationRequest:facts.task.request,layoutPreference:card&&!['superseded','error'].includes(card.state)?card.text:undefined,trigger:facts.stage,comparisonReview:card&&card.revision===displayRequestRevision?null:comparisonReview(facts),skill:SKILL,currentPage:await call(`/api/tasks/${id}/frontend?target=page`),validationFeedback:state.feedback||null}:{...facts,validationFeedback:state.feedback||null,rejectedUpdate:state.rejectedUpdate||null};
+   if(toolMode && facts.views?.length){
+    const model=await call(`/api/tasks/${id}/frontend?target=model`);
+    if(model.displayEvidence)prompt.deliveredModel={caseRoot:model.caseRoot,view:model.displayEvidence.view,evidence:model.displayEvidence};
+   }
    if(prompt.comparisonReview){
     const documents=facts.availableDocuments||[];
     const report=documents.find(path=>/^report\.md$/i.test(path))||(documents.length===1?documents[0]:null);
@@ -182,7 +203,7 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
     // Verify even a no-op claim: the model may still be loading, or the page
     // may have disconnected since the child's last successful observation.
     const page=await call(`/api/tasks/${id}/frontend?target=page`),expected=published||session.renderExpected||page;
-    const review=comparisonReview(latest),exception=result.structured.comparisonException;
+    const review=card&&card.revision===displayRequestRevision?null:comparisonReview(latest),exception=result.structured.comparisonException;
     if(missingComparison(review,exception,latest.task.latestRequest||latest.task.request)){
      throw new Error('已有多个完成工况，当前页面还缺少工况比较图。读取 data 中的结果表和报告，选择可比输入与响应，先提交一幅有单位的真实数据图，再核对页面。显式格式限制或数据无法比较时填写 comparisonException。');
     }
@@ -240,7 +261,7 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
   }).catch(()=>{});
  };
  const discover=async()=>{
-  for(const agent of ctx.agents?.roots?.()||[])if(agent.session.header.origin!=='subagent'&&![...states.values()].some(s=>s.agent===agent))notify(agent);
+  for(const agent of ctx.agents?.roots?.()||[])if(agent.status==='running'&&agent.session.header.origin!=='subagent'&&![...states.values()].some(s=>s.agent===agent))notify(agent);
   const tasks=await call('/api/tasks');
   if(!Array.isArray(tasks)){
    // Older embedders expose individual observations without a task index.
@@ -250,12 +271,24 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
   for(const task of tasks){
    if(task.draft)continue;
    const previous=observedTasks.get(task.id);
-   const data=JSON.stringify([task.workspaceRevision||0,task.evidence?.revision,task.study?.version,task.status]);
+   const data=JSON.stringify([task.workspaceRevision||0,task.modelVersion,task.deliveryVersion,task.study?.version,task.status]);
    observedTasks.set(task.id,{data,issue:task.renderIssue});
    const changed=previous&&previous.data!==data;
    const savedRequest=task.presenter?.displayRequestRevision;
-   const missed=!previous&&(savedRequest!==undefined||(task.workspaceRevision||0)>0&&task.status&&task.presenter?.state!=='idle');
-   const newError=task.renderIssue&&task.renderIssue!==previous?.issue;
+   const presenterState=task.presenter?.state;
+   const pending=['queued','running','waiting'].includes(presenterState);
+   const pendingCard=task.layoutRequest && ['queued','running','waiting','data'].includes(task.layoutRequest.state);
+   // Observation starts at the retained task revision. Historical receipts
+   // only wake a worker for unfinished work or subsequent data changes.
+   const missed=!previous&&(pending&&(!task.layoutRequest||task.layoutRequest.revision!==savedRequest||pendingCard)||
+     !presenterState&&(task.workspaceRevision||0)>0&&task.status);
+   if(pending&&pendingCard&&savedRequest!==undefined&&task.layoutRequest.revision===savedRequest){
+    const state=stateFor(task.id);
+    if(!(state.cardRevision>=savedRequest)){
+     state.cardRevision=savedRequest;request(task.id,savedRequest);continue;
+    }
+   }
+   const newError=previous&&task.renderIssue&&task.renderIssue!==previous.issue;
    if(!changed&&!missed&&!newError)continue;
    const state=stateFor(task.id);
    if(!changed&&!missed&&(state.busy||state.awaitingFrontend||state.failures>2||state.uiRepairAttempts>2))continue;
@@ -281,9 +314,10 @@ export function mountPresenter(ctx,call,resolveTask,{timeoutMs=300000,maxWorkers
  }
  ctx.on('agent/disposed',({agent})=>{for(const state of states.values())if(state.agent===agent)state.agent=null;});
  ctx.effect(()=>async()=>{closed=true;clearInterval(timer);const runs=[];for(const s of states.values()){s.controller?.abort();if(s.run)runs.push(s.run.dispose());if(s.ownerPromise)runs.push(s.ownerPromise.then(h=>h.dispose()));}await Promise.allSettled(runs);states.clear();owners.clear();});
- return {notify,reviewSaved,request(id,displayRequestRevision){
+ function request(id,displayRequestRevision){
   const state=stateFor(id);state.requestEpoch=(state.requestEpoch||0)+1;
   state.displayRequestRevision=displayRequestRevision;delete state.pendingDisplayReceipt;
   state.controller?.abort(new Error('新的显示请求已替代当前前端操作'));state.awaitingFrontend=null;state.awaitingUI=null;state.awaitingView=null;state.uiRepairAttempts=0;state.settled=false;state.displayRequest=true;state.failures=0;state.feedback=null;state.failedFeedback=null;state.retryAt=0;state.revision=null;void pump(state);
- }};
+ }
+ return {notify,reviewSaved,request};
 }

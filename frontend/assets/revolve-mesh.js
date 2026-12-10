@@ -4,8 +4,10 @@ const profiles=new WeakMap(),surfaces=new WeakMap();
 const cross=(a,b,c)=>(b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0]);
 
 function wedgeAxis(mesh,extent){
- if(mesh.dimensionality!==2||!mesh.cellEdges)return null;
+ const radial1D=mesh.dimensionality===1&&!!mesh.wedgeGeometry;
+ if((!radial1D&&mesh.dimensionality!==2)||!mesh.cellEdges)return null;
  for(let axis=0;axis<3;axis++){
+  if(radial1D&&mesh.wedgeGeometry.axis!=='xyz'[axis])continue;
   const radial=[0,1,2].filter(i=>i!==axis),angles=[];
   for(const p of mesh.points)if(Math.hypot(...radial.map(i=>p[i]))>extent*1e-6)angles.push((Math.atan2(p[radial[1]],p[radial[0]])+Math.PI)%Math.PI);
   angles.sort((a,b)=>a-b);const groups=[];
@@ -70,7 +72,7 @@ export function rotationProfile(mesh){
   polygons.push({cell,vertices:polygon});
  }
  const count=mesh.cellCenters?.length||mesh.cellEdges?.length||mesh.cells.reduce((n,c)=>Math.max(n,c+1),0);
- const profile=polygons.length===count?{axis,radial,points,polygons,tol,centres:mesh.cellCenters}:null;
+ const profile=polygons.length===count?{axis,radial,points,polygons,tol,sourceDimension:mesh.reconstruction?.sourceDimension||mesh.dimensionality,centres:mesh.cellCenters}:null;
  profiles.set(mesh,profile);return profile;
 }
 
@@ -110,6 +112,6 @@ function build(p,angle){
  }
  const result={points,triangles,cells,dimensionality:2,preferredView:angle?'3d':['yz','xz','xy'][p.radial[1]]};
  if(p.centres)result.cellCenters=p.centres.map(c=>xyz([Math.hypot(...p.radial.map(i=>c[i])),c[p.axis]],0));
- if(angle)result.reconstruction={type:'axisymmetric-revolve',axis:'xyz'[p.axis],angle,startAngle:360-angle,sourceDimension:2};
+ if(angle)result.reconstruction={type:'axisymmetric-revolve',axis:'xyz'[p.axis],angle,startAngle:360-angle,sourceDimension:p.sourceDimension};
  return result;
 }

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 
+from result_downloads import FOLDER as DOWNLOAD_FOLDER, published_file, published_names
 from progress_history import current_progress,record_progress,execution_history
 
 REPO=Path(__file__).resolve().parents[1]
@@ -87,7 +88,7 @@ def validate_mesh(mesh,count):
     if 'cellCenters' in mesh and (len(mesh['cellCenters'])!=count or any(len(p)!=3 or not all(number(v) for v in p) for p in mesh['cellCenters'])):raise ValueError('极值标注的单元中心无效')
     if 'reconstruction' in mesh:
         r=mesh['reconstruction'];angle=r.get('angle')
-        if r.get('type')!='axisymmetric-revolve' or r.get('axis') not in {'x','y','z'} or not number(angle) or not 0<angle<=360 or r.get('sourceDimension')!=2:raise ValueError('轴对称旋转重建元数据无效')
+        if r.get('type')!='axisymmetric-revolve' or r.get('axis') not in {'x','y','z'} or not number(angle) or not 0<angle<=360 or r.get('sourceDimension') not in (1,2):raise ValueError('轴对称旋转重建元数据无效')
     if 'cellEdges' in mesh:
         if len(mesh['cellEdges'])!=count or any(not edges or len(edges)%2 or any(not isinstance(i,int) or isinstance(i,bool) or not 0<=i<len(points) for i in edges) for edges in mesh['cellEdges']):raise ValueError('单元切片拓扑无效')
 
@@ -117,6 +118,7 @@ def validate_bundle(bundle):
         a,b=v['range']
         if not number(a) or not number(b) or b<=a:raise ValueError('色标范围无效')
     boundary_fields = None
+    checked_meshes = set()
     for frame in frames:
         patches = frame.get('boundarySamples', {})
         if not isinstance(patches, dict): raise ValueError('边界采样表无效')
@@ -138,8 +140,10 @@ def validate_bundle(bundle):
             values=frame['fields'][v['id']]
             if len(values)!=len(r) or not all(number(x) for x in values):raise ValueError('场值与单元数量不匹配')
         if meta['shape']=='mesh':
-            validate_mesh(data['meshes'][frame['mesh']],len(r))
             mesh=data['meshes'][frame['mesh']]
+            if frame['mesh'] not in checked_meshes:
+                validate_mesh(mesh,len(r))
+                checked_meshes.add(frame['mesh'])
             if meta.get('reconstruction')!=mesh.get('reconstruction'):raise ValueError('重建声明与实际几何不一致')
             if meta.get('supportsExtrema') and not mesh.get('cellCenters'):raise ValueError('极值标注缺少真实单元中心')
     if meta['shape']!='mesh' and any(a>b for a,b in zip(r,r[1:])):raise ValueError('径向坐标必须递增')
@@ -166,8 +170,11 @@ class TaskRegistry:
                 interrupted_build=meta.get('calculatorRequest',{}).get('state')=='building'
                 if interrupted_build:
                     meta['calculatorRequest'].update(state='waiting')
-                interrupted_display='displayRequestRevision' in meta.get('presenter',{}) or meta.get('presenter',{}).get('state') in {'running','queued','waiting'}
+                interrupted_display=meta.get('presenter',{}).get('state') in {'running','queued','waiting'}
                 if interrupted_display:
+                    if meta.get('layoutRequest',{}).get('revision')==meta.get('presenter',{}).get('displayRequestRevision') and meta.get('layoutRequest'):
+                        meta['layoutRequest'].update(state='warning',note='工作台已重启，请确认图表或重新提交调整。')
+                        meta.pop('latestDisplayPrompt',None)
                     meta['presenter']={'state':'warning','message':'工作台已重启，上次显示调整尚未确认'}
                     record_render(meta)
                 if 'progressHistory' not in meta:
@@ -199,8 +206,6 @@ class TaskRegistry:
         self.dashboard=Dashboard(self)
         from process_monitor import ProcessMonitor
         self.process_monitor=ProcessMonitor(self)
-        from evidence import EvidenceService
-        self.evidence=EvidenceService(self)
     def _job(self,ident):
         if ident not in self.jobs:raise KeyError('任务不存在')
         return self.jobs[ident]
@@ -213,6 +218,7 @@ class TaskRegistry:
         primary_schema=bundle['schema'] if bundle else primary.get('schema') if primary else None
         primary_task=bundle['task'] if bundle else primary.get('task') if primary else None
         result={'id':m['id'],'title':m['title'],'status':m['status'],'runtime':True,'nativeSessionId':m.get('nativeSessionId'),'nativeWorkspaceId':m.get('nativeWorkspaceId'),'nativeSessionIds':m.get('nativeSessionIds',[]),'draft':m.get('draft',False),'description':m['prompt'][:80],'resultReady':primary_schema=='mandifuel.viewer/v1','modelReady':bool(primary_task),'previewReady':primary_schema=='mandifuel.mesh/v1','modelVersion':m.get('modelVersion',m.get('resultVersion',0)),'resultVersion':m.get('resultVersion',0),'createdAt':m['createdAt'],'updatedAt':m['updatedAt'],'error':m.get('error'),'importError':m.get('importError'),'presentationError':m.get('presentationError'),'cells':0,'fields':[],'shape':'mesh','duration':max(0,time.time()-datetime.fromisoformat(m['createdAt']).timestamp()),'solverStarts':None,'eventCount':len(m.get('events',[])),'inputCount':len(m.get('inputs',[])),'fileCount':len(m.get('files',[]))}
+        result['downloads']=published_names(job['workspace'])
         if primary_task:result.update(primary_task)
         presentation=copy.deepcopy(m.get('presentation',{}))
         viewrows=[{'id':key,'label':v['label'],'kind':'mesh' if (v['bundle']['schema'] if 'bundle' in v else v['schema'])=='mandifuel.mesh/v1' else 'results','task':copy.deepcopy(v['bundle']['task'] if 'bundle' in v else v['task']),'version':'-'.join(map(str,v['stamp'])) if v.get('stamp') else m.get('modelVersion',0)} for key,v in views.items()]
@@ -239,13 +245,20 @@ class TaskRegistry:
                 if any(item['nonConvexCells'] for item in limitations):row['task']['sliceLimitations']=limitations
         primary_row=next((row for row in viewrows if row['id']==m.get('defaultView')),None)
         if primary_row and primary_row['task'].get('timeUnit'):result['timeUnit']=primary_row['task']['timeUnit']
-        from presentation import default_controls
+        from presentation import default_controls,CONTROL_SPECS
         from ui_policy import clean_document
         if presentation.get('ui'):presentation['ui'],_=clean_document(presentation['ui'])
         presentation.pop('progress',None)
         presentation.setdefault('controls',default_controls(result,viewrows,presentation.get('rendering')))
+        declared={c['id'] for c in presentation['controls']}
+        for key in presentation.get('tuningControls',[]):
+            if primary_task and key in CONTROL_SPECS and key not in declared:
+                row=dict(CONTROL_SPECS[key],id=key)
+                if key in ('scaleX','scaleY','scaleZ'):row.pop('step',None)
+                presentation['controls'].append(row)
         result.update(id=m['id'],title=m['title'],status=m['status'],presentation=presentation,presentationVersion=m.get('presentationVersion',0),views=viewrows,defaultView=m.get('defaultView','main'),presenter=copy.deepcopy(m.get('presenter',{})))
         result['renderProgress']={'current':current_render_step(m)}
+        if m.get('layoutRequest'):result['layoutRequest']=copy.copy(m['layoutRequest'])
         result['calculatorRequest']=copy.deepcopy(m.get('calculatorRequest',{'state':'off'}))
         if m.get('study'):
             from study import summary
@@ -256,13 +269,22 @@ class TaskRegistry:
         result['progressCount']+=len(m.get('renderHistory',[]))
         case_events=[e for e in m.get('workspaceWatch',{}).get('events',[]) if e.get('kind')=='case']
         result['modelExpected']=bool(primary_task or result['study'] or case_events or m.get('processState',{}).get('cases') or m['status']!='completed')
-        result['evidence']=copy.deepcopy(m.get('evidence',{}))
         issues=current_render_errors(m)
         if issues:
             result['renderIssue']=hashlib.sha256(json.dumps(issues,sort_keys=True).encode()).hexdigest()[:16]
         result.pop('code',None);return result
     def list(self):
         with self.lock:return [self.public(j) for j in sorted(self.jobs.values(),key=lambda j:j['meta']['createdAt'],reverse=True)]
+    def routing(self,ident):
+        """Small admission context independent of plots, files and mesh inspection."""
+        with self.lock:
+            job=self._job(ident);m=job['meta'];p=m.get('presentation',{})
+            return {'task':{'draft':bool(m.get('draft')),'modelReady':bool(job.get('views') or job.get('bundle')),
+                            'study':bool(m.get('study')),'fileCount':len(m.get('files',[])),
+                            'latestRequest':latest_request(m),
+                            'presentation':{'ui':bool(p.get('ui')),'controls':p.get('controls',[]),
+                                            'parameterValues':p.get('parameterValues',{})}}}
+
     def snapshot(self,ident):
         with self.lock:
             job=self._job(ident);return {'task':self.public(job),'cursor':job['seq'],'inputs':copy.deepcopy(job['meta'].get('inputs',[])),'files':copy.deepcopy(job['meta'].get('files',[]))}
@@ -298,8 +320,14 @@ class TaskRegistry:
             if session_id not in ids:ids.append(session_id)
             self._save(job)
         return self.snapshot(ident)
-    def draft(self):
+    def draft(self,*,fresh=False,resume=None):
         with self.lock:
+            if resume:
+                job=self.jobs.get(resume)
+                if job and job['meta'].get('draft') and job['meta']['status']=='draft':
+                    return dict(self.snapshot(resume),workspace=str(job['workspace']),prompt='')
+            if fresh or resume:
+                return self.prepare('',title='新任务',draft=True)
             for job in self.jobs.values():
                 if job['meta'].get('draft') and job['meta']['status']=='draft' and job['workspace'].resolve().is_relative_to(self.root):
                     return dict(self.snapshot(job['meta']['id']),workspace=str(job['workspace']),prompt='')
@@ -309,12 +337,37 @@ class TaskRegistry:
             for ident,job in self.jobs.items():
                 if Path(cwd).resolve()==job['workspace'].resolve():self.bind(ident,session_id);return {'taskId':ident}
         return {'taskId':None}
+    def request_layout(self,ident,body):
+        text=body.get('text');nonce=body.get('id')
+        if not isinstance(text,str) or not 1<=len(text.strip())<=2000:raise ValueError('请输入 1–2000 字的图表调整要求。')
+        if not isinstance(nonce,str) or not re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}',nonce):raise ValueError('调整请求标识无效。')
+        with self.lock:
+            job=self._job(ident);meta=job['meta']
+            if meta.get('draft'):raise ValueError('开始计算任务后即可调整图表。')
+            previous=meta.get('layoutRequest',{})
+            if nonce==previous.get('id'):
+                if text.strip()!=previous['text']:raise ValueError('调整请求已变更，请重新提交。')
+            else:
+                if body.get('baseRevision')!=previous.get('revision',0):
+                    from slot_protocol import FrontendConflict
+                    raise FrontendConflict('本任务已有更新的调整要求，请确认后再提交。')
+                self.native_event(ident,{'kind':'display-prompt','text':text,'layoutId':nonce})
+            return {'task':self.public(job)}
+
     def set_presenter(self,ident,data):
         with self.lock:
             job=self._job(ident)
             presenter=dict(data)
             if presenter.get('displayRequestRevision')!=job['meta'].get('presenter',{}).get('displayRequestRevision'):
                 return False
+            layout=job['meta'].get('layoutRequest')
+            if layout and layout['revision']==presenter.get('displayRequestRevision'):
+                state=presenter.get('state')
+                layout['state']='data' if state=='waiting' and presenter.get('waitingForData') else state
+                layout['note']=str(presenter.get('message',''))[:200] if state in {'warning','error'} else ''
+                if state=='idle' and not presenter.get('operator',{}).get('confirmed'):
+                    layout.update(state='warning',note='已处理，页面更新尚未确认。')
+                if state not in {'queued','running','waiting'}:job['meta'].pop('latestDisplayPrompt',None)
             if presenter.get('state') not in {'queued','running','waiting'}:
                 presenter.pop('displayRequestRevision',None)
             job['meta']['presenter']=presenter
@@ -336,8 +389,11 @@ class TaskRegistry:
                 text=payload.get('text','').strip()
                 if text:
                     meta.pop('endReason',None)
-                    meta.pop('latestDisplayPrompt',None)
-                    meta.get('presenter',{}).pop('displayRequestRevision',None)
+                    active=meta.get('presenter',{}).get('displayRequestRevision')
+                    if active is None or active!=meta.get('layoutRequest',{}).get('revision'):
+                        meta.pop('latestDisplayPrompt',None)
+                        meta.get('presenter',{}).pop('displayRequestRevision',None)
+                    meta['promptArtifactVersion']=[meta.get('workspaceWatch',{}).get('revision',0),meta.get('modelVersion',0),meta.get('studyVersion',0),meta.get('deliveryVersion',0)]
                     meta['latestPrompt']=text;meta['promptRevision']=meta.get('promptRevision',0)+1
                     presentation=dict(meta.get('presentation',{}));presentation.pop('deliveryRequirements',None);presentation['progress']={'summary':'正在处理新请求' if meta['promptRevision']>1 else '正在准备任务','stages':[]};meta['presentation']=presentation;meta['presentationVersion']=meta.get('presentationVersion',0)+1
                     if meta.get('draft'):meta.update(prompt=text,title=text.splitlines()[0][:24],draft=False);(job['workspace']/'request.txt').write_text(text)
@@ -348,7 +404,11 @@ class TaskRegistry:
                 presentation=dict(meta.get('presentation',{}));presentation.pop('deliveryRequirements',None);meta['presentation']=presentation;meta['presentationVersion']=meta.get('presentationVersion',0)+1
                 meta['presenter']={'state':'queued','message':'等待更新展示'}
                 record_render(meta)
-                if meta['status'] in {'completed','failed','stopped','interrupted'}:
+                if payload.get('layoutId'):
+                    meta['layoutRequest']={'id':payload['layoutId'],'revision':meta['displayPromptRevision'],'text':text,'state':'queued'}
+                elif meta.get('layoutRequest'):
+                    meta['layoutRequest'].update(state='superseded',note='')
+                if payload.get('layoutId') or meta['status'] in {'completed','failed','stopped','interrupted'}:
                     meta['presenter']['displayRequestRevision']=meta['displayPromptRevision']
             elif kind=='failure':
                 meta['status']='failed';meta['error']=payload.get('error','原生会话创建失败');presentation=dict(meta.get('presentation',{}));presentation['progress']={'summary':'本轮执行失败','stages':[]};meta['presentation']=presentation;meta['presentationVersion']=meta.get('presentationVersion',0)+1
@@ -495,9 +555,8 @@ class TaskRegistry:
                     digest=hashlib.sha256(json.dumps([meta.get('promptRevision',0),value],sort_keys=True,ensure_ascii=False).encode()).hexdigest()
                     if signatures.get(key)!=digest:
                         if key=='rendering':
-                            from rendering import merge_rendering
-                            value=merge_rendering(presentation.get('rendering'),value)
-                            presentation['renderingRevision']=presentation.get('renderingRevision',0)+1
+                            from rendering import apply_render_preset
+                            value=apply_render_preset(presentation,value)
                         if key=='viewState':presentation['viewStateRevision']=presentation.get('viewStateRevision',0)+1
                         if key=='interactions':presentation['interactionRevision']=presentation.get('interactionRevision',0)+1
                         if key=='ui':presentation['uiRevision']=presentation.get('uiRevision',0)+1
@@ -529,7 +588,20 @@ class TaskRegistry:
         while len(self.view_cache)>3 or sum(k[2] for k in self.view_cache)>MAX_JSON:self.view_cache.popitem(last=False)
         return bundle
     def fields(self,ident,view=None):
-        with self.lock:return copy.deepcopy(self._view_bundle(self._job(ident),view)['data'])
+        from display_evidence import saved_timeline
+        with self.lock:
+            job=self._job(ident)
+            bundle=self._view_bundle(job,view)
+            data=copy.deepcopy(bundle['data'])
+        if not data.get('frames') or not bundle.get('caseRoot'):
+            return data
+        try:
+            case=inside(job['workspace'],bundle['caseRoot'])
+        except (OSError,ValueError):
+            return data
+        coverage=saved_timeline(case,bundle['task']['fields'],data['frames'])
+        if coverage is not None:data['timeCoverage']=coverage
+        return data
     def study(self,ident):
         with self.lock:
             value=self._job(ident)['meta'].get('study')
@@ -543,6 +615,8 @@ class TaskRegistry:
     def file(self,ident,path):
         with self.lock:
             job=self._job(ident);allowed={f['path'] for f in job['meta'].get('inputs',[])+job['meta'].get('files',[])}
+            if Path(path).parts[:2]==DOWNLOAD_FOLDER.parts:
+                return published_file(job['workspace'],path)
             if path not in allowed:raise ValueError('文件未登记在交付清单中')
             result=inside(job['workspace'],path)
             if not result.is_file() or result.stat().st_size>MAX_JSON:raise ValueError('文件不可用或超过大小限制')
@@ -553,7 +627,6 @@ class TaskRegistry:
             if after>=job['seq']:self.condition.wait(timeout=12)
             return [copy.deepcopy(e) for e in job['journal'] if e['id']>after]
     def close(self):
-        self.evidence.close()
         self.process_monitor.close()
         self.dashboard.close()
         with self.condition:self.shutting_down=True;self.condition.notify_all()

@@ -11,10 +11,9 @@ uniform vec4 uCamera;
 uniform vec2 uRange;
 uniform vec2 uPan;
 uniform vec3 uStretch;
-uniform float uWire;
-varying float vValue;
-varying float vLight;
-varying vec3 vPosition;
+varying mediump float vValue;
+varying mediump float vLight;
+varying mediump vec3 vPosition;
 vec3 rotate(vec3 v) {
  float cy=cos(uCamera.x), sy=sin(uCamera.x), ct=cos(uCamera.y), st=sin(uCamera.y);
  vec3 q=vec3(v.x*cy-v.y*sy,v.x*sy+v.y*cy,v.z);
@@ -30,8 +29,8 @@ void main(){
 }`;
 const FRAGMENT = `
 precision mediump float;
-varying float vValue;
-varying float vLight;
+varying mediump float vValue;
+varying mediump float vLight;
 uniform float uWire;
 uniform float uClip;
 uniform float uGeometryOnly;
@@ -39,7 +38,7 @@ uniform float uClipAngle;
 uniform sampler2D uPalette;
 uniform vec3 uWireColor;
 uniform float uOpacity;
-varying vec3 vPosition;
+varying mediump vec3 vPosition;
 void main(){
  if(uClip>0.5 && dot(vPosition.xy,vec2(cos(uClipAngle),sin(uClipAngle)))>0.0) discard;
  vec3 c=texture2D(uPalette,vec2((vValue*255.0+0.5)/256.0,0.5)).rgb;
@@ -121,12 +120,12 @@ export class ModelViewer {
      if(this.cut)for(const p of [p0,p1])add([point(r,p,-zmax),point(rr,p,-zmax),point(rr,p,zmax),point(r,p,zmax)],mid);
     }
    }
-  }else{
+  }else if(task.shape==='sphere'||task.shape==='shell'){
    const sphere=(r,p,t)=>[r*Math.sin(t)*Math.cos(p),r*Math.sin(t)*Math.sin(p),r*Math.cos(t)];
    const lo=task.innerRadius/task.radius;
    for(const radius of lo>0?[lo,1]:[1])for(let k=0;k<lat;k++){const t=Math.PI*k/lat,tt=Math.PI*(k+1)/lat;for(let j=0;j<segments;j++){const p=p0+(p1-p0)*j/segments,q=p0+(p1-p0)*(j+1)/segments;add([sphere(radius,p,t),sphere(radius,q,t),sphere(radius,q,tt),sphere(radius,p,tt)],radius*task.radius);}}
    if(this.cut){const layers=task.cells;for(const p of [p0,p1])for(let k=0;k<layers;k++){const r=lo+(1-lo)*k/layers,rr=lo+(1-lo)*(k+1)/layers;for(let j=0;j<lat;j++){const t=Math.PI*j/lat,tt=Math.PI*(j+1)/lat;add([sphere(r,p,t),sphere(rr,p,t),sphere(rr,p,tt),sphere(r,p,tt)],(r+rr)/2*task.radius);}}}
-  }
+  }else{throw new Error('无法确认显示几何，请使用原始网格');}
   const positions=[],normals=[],radii=[],edges=[];
   for(const face of this.faces){const ps=face.points;const normal=polygonNormal(ps);for(const i of [0,1,2,0,2,3]){positions.push(...ps[i]);normals.push(...normal);radii.push(face.r);}for(let i=0;i<4;i++)edges.push(...ps[i],...ps[(i+1)%4]);}
   this.vertexCount=radii.length;this.edgeCount=edges.length/3;this.radii=radii;
@@ -151,6 +150,7 @@ export class ModelViewer {
   gl.uniform2f(this.locations.pan,this.camera.panX||0,this.camera.panY||0);gl.uniform4f(this.locations.camera,this.camera.yaw,this.camera.tilt,scale,aspect);gl.uniform2f(this.locations.range,0,1);gl.uniform1f(this.locations.wire,0);gl.uniform1f(this.locations.geometryOnly,this.geometryOnly?1:0);gl.uniform1f(this.locations.clip,this.native&&this.cut&&this.displayMode!=='slice'?1:0);gl.uniform1f(this.locations.clipAngle,this.cutAngle*Math.PI/180);
   const attribute=(buffer,loc,n)=>{gl.bindBuffer(gl.ARRAY_BUFFER,buffer);gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,n,gl.FLOAT,false,0,0);};attribute(this.buffers.positions,this.locations.position,3);attribute(this.buffers.normals,this.locations.normal,3);attribute(this.buffers.values,this.locations.value,1);gl.drawArrays(gl.TRIANGLES,0,this.vertexCount);gl.disable(gl.POLYGON_OFFSET_FILL);
   if(this.mesh){attribute(this.buffers.edges,this.locations.position,3);gl.disableVertexAttribArray(this.locations.normal);gl.vertexAttrib3f(this.locations.normal,0,1,0);gl.disableVertexAttribArray(this.locations.value);gl.vertexAttrib1f(this.locations.value,0);gl.uniform1f(this.locations.wire,1);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false);gl.drawArrays(gl.LINES,0,this.edgeCount);gl.depthMask(true);gl.disable(gl.BLEND);}
+  this.drawRevision=(this.drawRevision||0)+1;this.canvas.dataset.drawRevision=String(this.drawRevision);
   this.drawAnnotations();
  }
  drawAnnotations(){

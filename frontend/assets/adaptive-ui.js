@@ -4,7 +4,6 @@ import {resolveSource,probeRecord,probeDescription} from './data-sources.js';
 import {chartSVG,CHART_TYPES,escape,format,tableCSV,tableColumns,tableRows,formatCell,chartDataTable} from './chart-view.js';
 import {hasWorkspaceContent,settingsControlGroups,uiInScope,caseTabs} from './ui-placement.js';
 import {ChartInteraction} from './chart-interaction.js';
-import {evidenceLink,evidenceLabels,evidenceGroups,evidenceNumber} from './evidence-browser.js';
 
 const containers=new Set(['row','column','grid','tabs']);
 const element=(tag,className,text)=>{const e=document.createElement(tag);if(className)e.className=className;if(text!==undefined)e.textContent=text;return e;};
@@ -74,8 +73,6 @@ export class AdaptiveUI{
      if(this.nodes.get(entry.node.id)===entry)return this.onAction({type:'view',state:entry.node.state});
     }).then(()=>{entry.error=null;this.observe();},error=>this.showError(entry,error));
    }
-   if(entry.node.type==='evidence')this.renderEvidence(entry);
-   if(entry.node.evidence?.length)this.renderEvidence(entry,true);
    if(entry.node.type==='controls'&&entry.node.placement==='inline')this.renderControls(entry);
    if(entry.visible){try{const visible=entry.visible(context.bounds||{},context.parameters);if(typeof visible!=='boolean')throw new Error('组件可见性需要布尔值');entry.visibleValue=visible;entry.element.hidden=!visible;entry.visibilityError=null;}catch(error){entry.visibilityError=error.message;entry.element.hidden=false;}}
   }
@@ -176,7 +173,6 @@ export class AdaptiveUI{
    entry.modelDirective=JSON.stringify(node.state);
    entry.pendingModelState=!!node.state&&(entry.modelDirective!==retained?.modelDirective||old?.pendingModelState);
   }else if(node.type==='text')entry.body.append(element('p','adaptive-text',node.text));
-  else if(node.type==='evidence')this.renderEvidence(entry);
   else if(node.type==='image'){
    const figure=element('figure','adaptive-image'),img=element('img');img.alt=node.alt;img.src=this.context.imageURL(node.file);img.addEventListener('load',()=>{entry.error=null;this.observe();});img.addEventListener('error',()=>this.showError(entry,new Error('图片未能载入')));figure.append(img);if(node.caption)figure.append(element('figcaption','',node.caption));entry.body.append(figure);
   }
@@ -195,40 +191,6 @@ export class AdaptiveUI{
    if(CHART_TYPES.has(node.type)){const png=element('button','','PNG');png.type='button';png.addEventListener('click',async()=>{try{const svg=entry.body.querySelector('svg');if(!svg)return;const canvas=document.createElement('canvas'),box=svg.getBoundingClientRect();canvas.width=Math.round(box.width*2);canvas.height=Math.round(box.height*2)+70;const c=canvas.getContext('2d');c.fillStyle=this.theme().panel;c.fillRect(0,0,canvas.width,canvas.height);c.fillStyle=this.theme().ink;c.font='24px "Workbench CJK",system-ui';c.fillText(node.title||'分析图',28,38);await paintSVG(c,svg,0,65,canvas.width,canvas.height-70);canvas.toBlob(blob=>{if(blob)download(blob,(node.title||node.id)+'.png');});}catch(error){this.showError(entry,error);}});actions.append(png);const menu=element('details','adaptive-chart-export');menu.append(element('summary','','导出'),actions);entry.tools.append(menu);}else wrapper.append(actions);
   }
   return wrapper;
- }
- renderEvidence(entry,citations=false){
-  const ids=citations?entry.node.evidence:entry.node.claims,context=this.context;
-  if(citations&&!entry.citations){entry.citations=element('div','adaptive-evidence-citations');entry.element.append(entry.citations);}
-  const host=citations?entry.citations:entry.body;
-  const claims=[...new Set(ids)].map(id=>context?.evidenceClaims?.get(id));
-  const key=JSON.stringify(claims),cache=citations?'citationKey':'evidenceKey';
-  if(entry[cache]===key)return;
-  entry[cache]=key;const expanded=new Set([...host.querySelectorAll('details[open]')].map(n=>n.dataset.group));
-  host.replaceChildren();if(!context?.openEvidence)return;
-  const table=citations?host:element('table','adaptive-evidence-table');
-  for(const group of evidenceGroups(claims.filter(Boolean))){
-   const claim=group[0];let name;
-   if(group.length>1){
-    name=element('details','evidence-group');name.dataset.group=group.map(c=>c.id).join(' ');name.open=expanded.has(name.dataset.group);
-    const roots=new Set(group.map(c=>c.caseRoot));
-    name.append(element('summary','',`${claim.title} · ${evidenceNumber(claim.value)} ${claim.unit}（${roots.size} 个算例）`));
-    const links=element('div','evidence-case-links');
-    for(const c of group)links.append(evidenceLink(c,context.openEvidence,c.caseRoot));
-    name.append(links);
-   }else{
-    name=element('div');name.append(evidenceLink(claim,context.openEvidence));
-    if(claim.caseRoot)name.append(element('small','evidence-origin',claim.caseRoot));
-   }
-   if(citations)table.append(name);
-   else{
-    const row=element('tr'),cell=element('td'),state=element('td');
-    const label=claim.key==='execution.final_time'&&claim.status==='verified'?'终点核对通过':evidenceLabels[claim.status]||claim.status;
-    const badge=element('span','evidence-status',label);
-    badge.dataset.state=claim.status;cell.append(name);state.append(badge);row.append(cell,state);table.append(row);
-   }
-  }
-  if(!citations)host.append(table);
-  if(claims.some(c=>!c))host.append(element('p','evidence-note','部分引用尚无当前记录，可在“结果核查”中查看。'));
  }
  theme(){const s=getComputedStyle(this.host),get=(key,fallback)=>s.getPropertyValue(key).trim()||fallback;return{ink:get('--ink','#17171a'),accent:get('--accent','#4f46e5'),line:get('--line','#e5e5e8'),panel:get('--panel','#ffffff')};}
  paintChart(entry,series){

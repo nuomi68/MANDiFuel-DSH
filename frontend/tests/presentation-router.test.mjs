@@ -38,11 +38,11 @@ test('native command admission uses the same router if the gateway bound a publi
 });
 test('compute or mixed requests preserve ordinary native admission',async()=>{
  for(const answer of [false]){
-  const h=await setup(answer);try{await h.controller.prompt(request('修改真实外壁温度并计算'),new AbortController().signal);assert.deepEqual(h.counts(),{admitted:1,requested:0});assert.equal(h.events.length,0);}finally{h.close();}
+  const h=await setup(answer);try{await h.controller.prompt(request('修改真实外壁温度并计算'),new AbortController().signal);assert.deepEqual(h.counts(),{admitted:1,requested:0});assert.equal(h.events.length,0);assert.deepEqual(h.calls.map(c=>c.path),['/api/tasks/task/routing']);}finally{h.close();}
  }
 });
-test('a failed routing provider cannot accidentally start a solver turn',async()=>{
- const h=await setup(new Error('provider unavailable'));try{await assert.rejects(h.controller.prompt(request('把曲线和模型联动'),new AbortController().signal),/尚未提交给计算助手/);assert.deepEqual(h.counts(),{admitted:0,requested:0});}finally{h.close();}
+test('a failed UI routing provider leaves an ordinary follow-up with native DSH',async()=>{
+ const h=await setup(new Error('provider unavailable'));try{await h.controller.prompt(request('解释刚才的偏差'),new AbortController().signal);assert.deepEqual(h.counts(),{admitted:1,requested:0});}finally{h.close();}
 });
 test('an explicit display admission does not depend on a routing model',async()=>{
  const h=await setup(new Error('provider unavailable'));try{await h.controller.prompt(request('仅前端展示：将三种结构的图表和物理场联动'),new AbortController().signal);assert.deepEqual(h.counts(),{admitted:0,requested:1});}finally{h.close();}

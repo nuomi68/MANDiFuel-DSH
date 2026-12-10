@@ -10,7 +10,7 @@ from slot_protocol import SLOTS,frontend_revision,patch_slots,FrontendConflict
 
 def snapshot(dashboard,ident,target='page',node_id=None):
     from registry import latest_request
-    if target not in {'page','main','aside','settings','model','data','capabilities','evidence'}:raise ValueError('未知前端状态目标')
+    if target not in {'page','main','aside','settings','model','data','capabilities'}:raise ValueError('未知前端状态目标')
     r=dashboard.registry
     with r.lock:
         job=r._job(ident);m=job['meta'];public=r.public(job);p=copy.deepcopy(public.get('presentation',{}))
@@ -33,11 +33,9 @@ def snapshot(dashboard,ident,target='page',node_id=None):
         result['modelRequirement']={'required':bool(public.get('modelReady')),'kind':('fields' if selected['kind']=='results' else 'mesh') if selected else ('fields' if public.get('resultReady') else 'mesh')}
         result['policy']={'scalarCards':False,'duplicateWindows':False,'progressOwner':'process-observer','physicalFieldWindow':'mesh first, saved fields next; collapse completed tasks without a model'}
         result['progress']=copy.deepcopy(public.get('progress',{}))
-        result['evidenceSummary']=copy.deepcopy(public.get('evidence',{}))
-        if target=='evidence':result.update(evidence=r.evidence.index(ident,node_id));return result
         if target=='page':
             document=p.get('ui') or {}
-            result.update(slots=copy.deepcopy(SLOTS),protected=['application-shell','native-dsh','workflow-progress','evidence-browser'],browser={'connected':age<20,'ageSeconds':round(age,1) if m.get('uiObservedAt') else None,**observation},viewer=copy.deepcopy(m.get('viewerState',{})),parameters=p.get('parameterValues',{}),composition={slot:_summary(document.get(key)) for slot,key in [('main','root'),('aside','aside')]},settings=[{'id':c['id'],'label':c.get('label'),'type':c['type']} for c in p.get('controls',[])])
+            result.update(slots=copy.deepcopy(SLOTS),protected=['application-shell','native-dsh','workflow-progress'],browser={'connected':age<20,'ageSeconds':round(age,1) if m.get('uiObservedAt') else None,**observation},viewer=copy.deepcopy(m.get('viewerState',{})),parameters=p.get('parameterValues',{}),composition={slot:_summary(document.get(key)) for slot,key in [('main','root'),('aside','aside')]},settings=[{'id':c['id'],'label':c.get('label'),'type':c['type']} for c in p.get('controls',[])])
         elif target in {'main','aside'}:
             tree=(p.get('ui') or {}).get('root' if target=='main' else 'aside')
             if node_id:
@@ -53,6 +51,29 @@ def snapshot(dashboard,ident,target='page',node_id=None):
             if node_id and not view:raise ValueError('当前任务没有该模型视图')
             root=view.get('caseRoot') if view else None
             result.update(views=views,rendering=p.get('rendering',{}),viewState=p.get('viewState',{}),viewer=copy.deepcopy(m.get('viewerState',{})),actualDisplay=observation.get('display',{}),values=p.get('parameterValues',{}),caseRoot=root,fieldFacts=dashboard.field_facts(ident,m,view['id']) if view else [],modelParameters=[s for s in p.get('parameters',[]) if not s.get('caseRoot') or s['caseRoot']==root])
+            if view and view['id'] in job.get('views', {}):
+                from display_evidence import display_evidence
+                bundle = r._view_bundle(job, view['id'])
+                viewer = m.get('viewerState', {})
+                at = viewer.get('time') if viewer.get('view') == view['id'] else None
+                frames = bundle['data'].get('frames') or []
+                frame_time = min(frames, key=lambda f: abs(f['time']-at))['time'] if frames and isinstance(at, (int,float)) else frames[-1]['time'] if frames else None
+                cache_key = (view['id'], view.get('version'), m.get('modelVersion'), frame_time)
+                cache = job.setdefault('displayEvidenceCache', {})
+                if cache_key not in cache:
+                    cache[cache_key] = dict(display_evidence(bundle, frame_time), view=view['id'])
+                    if len(cache) > 12:
+                        del cache[next(iter(cache))]
+                result['displayEvidence'] = dict(cache[cache_key])
+                if root and frames:
+                    from registry import inside
+                    from presentation import execution_receipt
+                    case = inside(job['workspace'], root)
+                    from display_evidence import time_coverage
+                    coverage = time_coverage(case, bundle['task'].get('fields', []), frames)
+                    if coverage is not None:
+                        coverage['solverSteps'] = execution_receipt(case).get('solver_steps')
+                        result['displayEvidence']['timeCoverage'] = coverage
             if root:
                 filename=(root+'/' if root!='.' else '')+'prepare.json'
                 record=next((f for f in m.get('files',[])+m.get('inputs',[]) if f['path']==filename),None)
@@ -86,21 +107,21 @@ def snapshot(dashboard,ident,target='page',node_id=None):
                 if case['latestTime']:case['fieldCatalog']=saved_field_catalog(path,case['latestTime'],case['fields'])
                 result['cases']=[{k:case.get(k) for k in ('caseRoot','latestTime','fields','fieldCatalog','execution')}]
                 return result
-            facts=dashboard.inspect(ident)
-            groups=('availableTables','availableRecords','availableReports','availableImages')
-            if node_id:
-                for key in groups:result[key]=[row for row in facts.get(key,[]) if row['file']==node_id]
-                if not any(result.get(key) for key in groups):raise ValueError('没有登记该数据文件，请先读取 data 索引')
-            else:
-                result['availableDocuments']=documents
-                result['cases']=[{'caseRoot':c['caseRoot'],'latestTime':c['latestTime'],'meshReady':c['meshReady'],'fieldCount':len(c['fields'])} for c in facts.get('cases',[])]
-                result['views']=[{k:v.get(k) for k in ('id','label','kind','caseRoot')}|{'task':{k:v['task'].get(k) for k in ('shape','radius','timeUnit','fields')}} for v in facts.get('views',[])]
-                result['availableTables']=[{'file':r['file'],'rows':r['rows'],'columns':[c['id'] for c in r['columns']]} for r in facts.get('availableTables',[])]
-                result['availableRecords']=[{k:r.get(k) for k in ('file','rowsPath','count')} for r in facts.get('availableRecords',[])]
-                result['availableReports']=[{'file':r['file'],'keys':list(r['metadata'])} for r in facts.get('availableReports',[])]
-                result['availableImages']=facts.get('availableImages',[])
-                for key in ('study','studyFile','studyRuns','studyVariables','workspaceHistory','deliveryRequirements'):result[key]=facts.get(key)
-            result['evidence']=copy.deepcopy(public.get('evidence',{}))
+        if target!='data':return result
+    facts=dashboard.inspect(ident)
+    groups=('availableTables','availableRecords','availableReports','availableImages')
+    if node_id:
+        for key in groups:result[key]=[row for row in facts.get(key,[]) if row['file']==node_id]
+        if not any(result.get(key) for key in groups):raise ValueError('没有登记该数据文件，请先读取 data 索引')
+    else:
+        result['availableDocuments']=documents
+        result['cases']=[{'caseRoot':c['caseRoot'],'latestTime':c['latestTime'],'meshReady':c['meshReady'],'fieldCount':len(c['fields'])} for c in facts.get('cases',[])]
+        result['views']=[{k:v.get(k) for k in ('id','label','kind','caseRoot')}|{'task':{k:v['task'].get(k) for k in ('shape','radius','timeUnit','fields')}} for v in facts.get('views',[])]
+        result['availableTables']=[{'file':r['file'],'rows':r['rows'],'columns':[c['id'] for c in r['columns']]} for r in facts.get('availableTables',[])]
+        result['availableRecords']=[{k:r.get(k) for k in ('file','rowsPath','count')} for r in facts.get('availableRecords',[])]
+        result['availableReports']=[{'file':r['file'],'keys':list(r['metadata'])} for r in facts.get('availableReports',[])]
+        result['availableImages']=facts.get('availableImages',[])
+        for key in ('study','studyFile','studyRuns','studyVariables','workspaceHistory','deliveryRequirements'):result[key]=facts.get(key)
     return result
 
 
@@ -121,10 +142,12 @@ def apply(dashboard,ident,request):
         job=r._job(ident);revision=frontend_revision(job['meta'])
         if 'expectedRequest' in request and request['expectedRequest']!=latest_request(job['meta']):raise FrontendConflict('已有新的用户请求，旧操作会话不可继续提交')
         if request.get('expectedRevision')!=revision:raise FrontendConflict('前端状态已变化，请重新 ui_inspect 后提交；当前版本 '+revision)
-        update,slots=patch_slots(r.public(job).get('presentation',{}),request)
+        previous=r.public(job).get('presentation',{})
+        update,slots=patch_slots(previous,request)
         from ui_policy import clean_document
         removed=[]
-        if 'ui' in update:update['ui'],removed=clean_document(update['ui'])
+        if 'ui' in update:
+            update['ui'],removed=clean_document(update['ui'])
     published=dashboard.publish(ident,update,expected_frontend_revision=revision)
     if published.get('importError'):raise ValueError(published['importError'])
     with r.lock:

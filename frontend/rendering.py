@@ -70,3 +70,29 @@ def merge_rendering(previous,update):
             for ident,style in value.items():fields[ident]={**fields.get(ident,{}),**style}
         else:result[key]=copy.deepcopy(value)
     return result
+
+
+def apply_render_preset(presentation, patch):
+    previous=presentation.get('rendering',{})
+    revision=presentation.get('renderingRevision',0)+1
+    axes=('scaleX','scaleY','scaleZ')
+    style_keys=('palette','reversePalette','opacity','background','wireColor')
+    fields=patch.get('fields',{}).values()
+    changed=[k for k in style_keys if k in patch or any(k in style for style in fields)]
+    old_scale=previous.get('scale',[1,1,1])
+    scales=[key for key,a,b in zip(axes,old_scale,patch.get('scale',[])) if a!=b]
+    if 'scale' in patch and not scales:
+        scales=[key for key,value in zip(axes,patch['scale']) if value!=1]
+    candidates=(['palette'] if 'palette' in changed else [])+scales+[k for k in changed if k!='palette']
+    if candidates or patch.get('reset'):
+        recent=[] if patch.get('reset') else presentation.get('tuningControls',[])
+        presentation['tuningControls']=list(dict.fromkeys(candidates+recent))[:2]
+    stamps=dict(presentation.get('styleEditVersions',{}))
+    touched=set(candidates)
+    if 'scale' in patch and not scales:touched.update(axes)
+    if any('range' in style for style in fields):touched.update(('scale','colorMin','colorMax'))
+    if patch.get('reset'):touched.update((*axes,*style_keys,'scale','colorMin','colorMax'))
+    stamps.update({key:revision for key in touched})
+    presentation['styleEditVersions']=stamps
+    presentation['renderingRevision']=revision
+    return merge_rendering(previous,patch)

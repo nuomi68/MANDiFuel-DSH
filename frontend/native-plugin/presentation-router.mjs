@@ -56,7 +56,9 @@ export async function mountPresentationRouter(ctx,{call,sessions,presenter,class
       const key=String(request.sessionId)+':'+request.requestId;
       if(accepted.has(key))return accepted.get(key);
       const displayOnly=explicitPresentation(text);
-      let snapshot;try{snapshot=await call(`/api/tasks/${id}`);}catch{
+      const lookup=AbortSignal.timeout(2500);
+      let snapshot;try{snapshot=await call(`/api/tasks/${id}/routing`,undefined,signal?AbortSignal.any([signal,lookup]):lookup);}catch{
+       if(signal?.aborted)throw signal.reason;
        if(displayOnly)throw new Error('展示服务暂不可用，请重试本次显示请求');
        return proceed();
       }
@@ -68,12 +70,11 @@ export async function mountPresentationRouter(ctx,{call,sessions,presenter,class
       let render=displayOnly;
       try{
        if(!render){
-        const facts=await call(`/api/tasks/${id}/observe`);
-        const context=JSON.stringify({request:text,previousRequest:facts.task?.latestRequest,controls:(facts.presentation?.controls||[]).map(c=>({id:c.id,label:c.label,group:c.group})),values:facts.presentation?.parameterValues});
+        const context=JSON.stringify({request:text,previousRequest:task.latestRequest,controls:(task.presentation?.controls||[]).map(c=>({id:c.id,label:c.label,group:c.group})),values:task.presentation?.parameterValues});
         render=await(classify?classify(text):classifyPresentation(ctx.llm,selection,context,cancel,createUserMessage));
        }
       }
-      catch(error){if(signal?.aborted)throw error;console.warn('Presentation routing unavailable:',String(error.message||error));throw new Error('暂时无法判断本条请求用途，尚未提交给计算助手，请重试。已有计算继续运行。');}
+      catch(error){if(signal?.aborted)throw error;console.warn('Presentation routing unavailable:',String(error.message||error));return proceed();}
       console.info('Presentation route:',render?'render':'compute',String(request.sessionId));
       if(!render)return proceed();
       if(accepted.has(key))return accepted.get(key);

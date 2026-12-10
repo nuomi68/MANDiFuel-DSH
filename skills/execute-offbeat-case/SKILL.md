@@ -38,7 +38,7 @@ Prepare 命中已验证参数契约时，复用其[参数计划入口](../prepar
 读取源算例实际的计算配方一次，沿用其中必需的预处理，不附加用户未要求的解析对照、绘图或清理。公共执行器在算例目录运行配方并等待结束。预计较长的求解、控制器或提取命令首次就通过 Bash 的 `run_in_background: true` 提交，再用原生作业句柄等待；前台超时是终止，不是自动转后台。下面是交给 Bash 的实际命令：
 
 ```bash
-python3 "$MANDIFUEL_PLUGIN_ROOT/skills/execute-offbeat-case/scripts/case_runner.py" run --case ./case -- bash run.sh
+python3 "$MANDIFUEL_PLUGIN_ROOT/skills/execute-offbeat-case/scripts/case_runner.py" run --case ./case -- bash ./run.sh
 ```
 
 Python 可从 `scripts/case_runner.py` 导入 `run_case(case, *, command=['bash', 'run.sh'], log='log.offbeat', end_time=None, timeout=None)` 或 `inspect_case(case, *, log='log.offbeat', end_time=None, exit_code=None)`，无需读取执行器实现。两者返回下述状态字典；`inspect_case` 不启动程序。多工况回调默认由共享 Study 调用本执行器，避免在模型轮次之间分别启动各点。
@@ -58,6 +58,8 @@ Python 可从 `scripts/case_runner.py` 导入 `run_case(case, *, command=['bash'
 ## 终态与完成标准
 
 标准瞬态循环的有效终点受 `controlDict.endTime` 与热源最后时间标记共同约束。自适应步长会向终点对齐，正常循环结束调用 `writeNow()`，因此终态提取使用执行器确认的终态目录，不要求额外修改周期写出。
+
+瞬态任务按执行回执的 `solver_steps` 或本轮日志的实际推进时刻核对步数。采用默认时间分辨率时至少完成 20 步；若少于 20 步，检查实际步长控制，在独立目标修正后重新运行。瞬态历程完成后，另核对目标字段实际保留的共同结果时刻。用结果 API 的 common_field_times(case, required_fields)，其中 required_fields 取自本任务需要交付的原生字段名，只计本次起算时刻之后至终点的时刻。初态可额外展示，探针与日志采样不计入完整空间场。报告分别给出“实际求解步数”和“可展示保存帧数”。已保存足够时直接交付；缺帧时说明缺口和写出设置，不把求解成功当成时间轴交付成功。用户要求保留历史或禁止重算时只报告；昂贵的追加重算先说明代价，再按授权处理。
 
 执行器返回 `status`、绝对 `result_root`、`end_time`、`final_time`、`times`、`exit_code`、`terminal_marker`、`solver_seconds`、`solver_steps` 和 `wall_seconds`。正常完成结合成功退出、正常终止标记和实际到达请求终点的目录判断；终止词 `end` 不区分大小写。执行器在时间值尺度的 `1e-12` 范围识别累加舍入误差，并将容差限制在已知时间步或已保存时刻间距的1%以内；`time_match` 给出判定方法和容差。它不会把明显少算或真实失败改为成功。
 

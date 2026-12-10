@@ -20,6 +20,29 @@ class WorkspaceWatchTests(unittest.TestCase):
         self.study={'schema':'mandifuel.study/v1','kind':'scan','parameters':[{'id':'x'}],'responses':[{'id':'temperature'}],'preview':{'fields':['T'],'time':'latest'},'runs':[{'id':'a','status':'queued','parameters':{'x':1},'responses':{},'caseRoot':'cases/a'},{'id':'b','status':'queued','parameters':{'x':2},'responses':{},'caseRoot':'cases/b'}]}
         (self.work/'delivery').mkdir();atomic(self.work/'delivery/study.json',self.study);atomic(self.work/'delivery/workbench.json',{'schema':'mandifuel.handoff/v1','study':'delivery/study.json'})
     def tearDown(self):self.r.close();self.temp.cleanup()
+    def test_page_observation_and_routing_never_enumerate_the_workspace(self):
+        self.case('a')
+        self.observe()
+        with patch('os.scandir',side_effect=AssertionError('request traversed the workspace')), \
+             patch('os.listdir',side_effect=AssertionError('request listed a directory')):
+            self.r.routing(self.id)
+            self.d.inspect(self.id)
+            self.d.observations.clear()
+            self.d.inspect(self.id)
+
+    def test_file_discovery_stops_at_shared_budget_before_publishing_a_partial_index(self):
+        from workspace_watch import ScanBudget,ScanLimit
+        self.observe()
+        index=self.work/'delivery/workspace-observation.json'
+        previous=index.read_bytes()
+        noise=self.work/'new-output';noise.mkdir()
+        for i in range(40):(noise/str(i)).touch()
+        budget=ScanBudget(20)
+        with patch('workspace_watch.ScanBudget',return_value=budget),self.assertRaises(ScanLimit):
+            self.d.watch_files(self.id,render=False)
+        self.assertEqual(budget.visited,20)
+        self.assertEqual(index.read_bytes(),previous)
+
     def case(self,name):
         for part in ['0','system','constant']:shutil.copytree(SOURCE/part,self.work/'cases'/name/part)
     def test_ordinary_csv_is_discovered_as_a_renderable_table_without_ui_handoff(self):

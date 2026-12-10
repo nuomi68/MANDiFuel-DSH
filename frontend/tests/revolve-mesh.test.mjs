@@ -27,6 +27,18 @@ test('turning off an existing partial revolution recovers a flat meridional sect
  assert(flat.points.every(p=>Math.abs(p[1])<1e-12));assert.deepEqual(new Set(flat.cells),new Set([0,1]));assert.equal(flat.reconstruction,undefined);
  assert.equal(flat.preferredView,'xz');assert.equal(revolveMesh(m,120).reconstruction.angle,120);
 });
+test('a one-dimensional section requires a verified axis and preserves inner voids and cell labels',()=>{
+ for(const [axis,perm] of [['z',[0,1,2]],['x',[2,0,1]]]){
+  const m=wedge();m.dimensionality=1;
+  m.points=m.points.map(p=>perm.map(i=>p[i]));
+  assert.equal(rotationProfile(m),null);
+  const verified={...m,wedgeGeometry:{axis}};
+  const result=revolveMesh(verified,360),radial=[0,1,2].filter(i=>i!=='xyz'.indexOf(axis));
+  assert.equal(result.reconstruction.sourceDimension,1);
+  assert.deepEqual(new Set(result.cells),new Set([0,1]));
+  assert(result.points.every(p=>Math.hypot(...radial.map(i=>p[i]))>=1-1e-10));
+ }
+});
 test('a full turn has no duplicate radial cut caps or seam vertices',()=>{
  const m=revolveMesh(wedge(),360);
  for(let j=0;j<m.triangles.length;j+=3){

@@ -51,6 +51,8 @@ readback = set_foam_entry(case, file='constant/solverDict',
                           entry='heatSourceOptions/lhgr', value='(0 18000 18000)')
 ```
 
+确定需要新增的可选键可用 `set_foam_entry(case, file, entry, value, create=True)` 插入并回读；默认调用只替换已有键。注释中的键不算生效。多工况复用同一输入结构时，先在首个独立副本回读实际改卡，再并行准备其他工况。
+
 返回包含 `file`、`entry` 和原生 `value` 回读。标量、列表、表格和整块字典使用 OpenFOAM 语法；CLI 不带 `--set` 或 `--set-file` 时仅回读。编辑定义文件，保留包含与宏不展开。原生写入可能归一化格式和数字拼写。
 
 含 `timePoints`、`axialLocations`、`data` 的无头包含片段仍是带键字典，可以直接编辑 `data`。多行替代值文件只放值本身：

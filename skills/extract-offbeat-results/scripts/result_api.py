@@ -141,6 +141,15 @@ def list_times(
     return tuple(item.name for item in directories)
 
 
+def common_field_times(result_root: str | Path, variables: Sequence[str]) -> tuple[str, ...]:
+    """Numeric time directories containing every requested native field file."""
+    names = tuple(dict.fromkeys(variables))
+    if isinstance(variables, str) or not names or any(not n or n in {'.', '..'} or Path(n).name != n for n in names):
+        raise ValueError("provide one or more field names")
+    return tuple(item.name for item in _backend.discover_numeric_directories(Path(result_root))
+                 if all((item.path / name).is_file() for name in names))
+
+
 def list_variables(
     result_root: str | Path,
     *,

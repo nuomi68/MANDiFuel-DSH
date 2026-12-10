@@ -354,3 +354,17 @@ test('restart resumes a persisted display request without a workspace change and
   task.workspaceRevision++;tick();await until(()=>observations>count);
  }finally{await h.close();}
 });
+
+test('opening the task index after restart leaves historical display receipts alone',async t=>{
+ let tick,observations=0;
+ t.mock.method(globalThis,'setInterval',fn=>{tick=fn;return 1;});
+ t.mock.method(globalThis,'clearInterval',()=>{});
+ const tasks=['idle','error','warning'].map(state=>({id:state,status:'completed',workspaceRevision:5,
+   renderIssue:'retained',presenter:{state,displayRequestRevision:3},layoutRequest:{state,revision:3}}));
+ const h=setup(async()=>{throw Error('unexpected worker');},async path=>{
+   if(path==='/api/tasks')return tasks;
+   if(path.endsWith('/observe'))observations++;
+   return {};
+ });
+ try{await delay(15);tick();await delay(15);assert.equal(observations,0);}finally{await h.close();}
+});

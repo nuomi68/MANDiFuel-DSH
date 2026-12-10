@@ -61,8 +61,12 @@ def validate_observation(state):
         if not isinstance(value,dict) or set(value)!={'visible','ready','kind','view','field'} or type(value['visible']) is not bool or type(value['ready']) is not bool or value['kind'] not in {'pending','mesh','fields'} or any(v is not None and not text(v,100) for v in [value['view'],value['field']]):raise ValueError('物理场窗口观察无效')
     if 'display' in state:
         value=state['display']
-        if not isinstance(value,dict) or set(value)-{'mesh','extrema','cut','cutAngle','cameraView','aspectMode','displayMode','sliceAxis','slicePosition','compare','compareField','scale','colorMin','colorMax','appearance','fieldMapping','boundarySamples'} or len(json.dumps(value))>5000:raise ValueError('前端实际显示状态无效')
+        if not isinstance(value,dict) or set(value)-{'mesh','extrema','cut','cutAngle','cameraView','aspectMode','displayMode','sliceAxis','slicePosition','compare','compareField','scale','colorMin','colorMax','appearance','fieldMapping','boundarySamples','canvasFootprint'} or len(json.dumps(value))>6800:raise ValueError('前端实际显示状态无效')
 
+        if 'canvasFootprint' in value:
+            rows=value['canvasFootprint']
+            if not isinstance(rows,list) or len(rows)!=24 or any(not isinstance(row,str) or len(row)!=48 or set(row)-set('.+#') for row in rows):
+                raise ValueError('模型画布采样无效')
         if 'boundarySamples' in value:
             samples=value['boundarySamples']
             if not isinstance(samples,list) or len(samples)>12:raise ValueError('边界面回执数量无效')

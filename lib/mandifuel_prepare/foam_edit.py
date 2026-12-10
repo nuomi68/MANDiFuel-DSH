@@ -38,8 +38,8 @@ def get_foam_entry(case: Path, file: str, entry: str, *, executable: str = 'foam
 
 
 def set_foam_entry(case: Path, file: str, entry: str, value: str | float | int,
-                   *, executable: str = 'foamDictionary') -> dict:
-    """Replace an existing entry and return its native readback after one staged edit.
+                   *, create: bool = False, executable: str = 'foamDictionary') -> dict:
+    """Replace an entry and return its native readback. Set create=True to allow insertion.
 
     The native writer normalizes formatting. Use task-local editing when the
     request requires preserving unselected text byte for byte.
@@ -50,7 +50,8 @@ def set_foam_entry(case: Path, file: str, entry: str, value: str | float | int,
     path = validated_case_file(case.resolve(), file)
     # Native -set also adds missing entries. Reading first keeps a resolved
     # replacement from silently becoming an unrelated new key after a typo.
-    _native(path, entry, '-value', executable=executable)
+    if not create:
+        _native(path, entry, '-value', executable=executable)
     descriptor, name = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     staged = Path(name)
     try:

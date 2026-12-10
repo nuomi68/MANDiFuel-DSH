@@ -27,11 +27,15 @@ class LinkedSelectionTests(unittest.TestCase):
   from export_case import export_case
   with tempfile.TemporaryDirectory() as directory:
    work=Path(directory);case=work/'case';shutil.copytree(Path(__file__).parent/'fixtures/radial-52',case)
-   target=work/'viewer.json';export_case(case,target,selectors=['T'],shape='sphere',radius=.01,time_unit='s',write_handoff=False)
+   target=work/'viewer.json'
+   for shape in ('sphere','shell'):
+    with self.assertRaisesRegex(ValueError,'球形几何'):
+     export_case(case,target,selectors=['T'],shape=shape,radius=.01,time_unit='s',write_handoff=False)
+   export_case(case,target,selectors=['T'],shape='rod',radius=.01,length=.1,time_unit='s',write_handoff=False)
    data=json.loads(target.read_text())['data'];mesh=data['meshes'][data['frames'][0]['mesh']]
    self.assertEqual(len(mesh['cellCenters']),len(data['frames'][0]['fields']['T']))
-   self.assertEqual(mesh['samplingGeometry'],'spherical');self.assertEqual(len(set(mesh['cellIds'])),len(data['r']))
-   for r,p in zip(data['r'],mesh['cellCenters']):self.assertAlmostEqual(r,sum(v*v for v in p)**.5)
+   self.assertNotEqual(mesh.get('samplingGeometry'),'spherical');self.assertEqual(len(set(mesh['cellIds'])),len(data['r']))
+   for r,p in zip(data['r'],mesh['cellCenters']):self.assertAlmostEqual(r,sum(v*v for v in p[:2])**.5)
  def test_declared_target_columns_and_units_are_checked_before_publication(self):
   with tempfile.TemporaryDirectory() as directory:
    work=Path(directory);(work/'history.json').write_text(json.dumps({'columns':['view','time','value'],'rows':[{'view':'a','time':10,'value':.5}]}))

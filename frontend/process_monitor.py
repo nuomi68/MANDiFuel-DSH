@@ -2,8 +2,9 @@
 import json
 import re
 import threading
+import time
 from pathlib import Path
-from workspace_watch import discover_cases,local_file
+from workspace_watch import discover_cases,local_file,ScanLimit
 from process_briefs import activity_topic, observe
 
 STEPS=[('prepare','算例输入'),('mesh','可用网格'),('solve','物理求解'),('results','结果提取')]
@@ -87,9 +88,10 @@ def process_progress(meta):
 
 class ProcessMonitor:
     def __init__(self,registry):
-        self.registry=registry;self.stop=threading.Event();self.signatures={};self.errors={};self.reporting_cache={};self.final_scans=set()
+        self.registry=registry;self.stop=threading.Event();self.signatures={};self.errors={};self.reporting_cache={};self.latest_cache={};self.final_scans=set()
         self.thread=threading.Thread(target=self._run,name='workflow-progress-observer',daemon=True);self.thread.start()
     def _run(self):
+        retry_at={}
         while not self.stop.wait(1.5):
             with self.registry.lock:
                 final_scans=self.final_scans.copy()
@@ -97,14 +99,17 @@ class ProcessMonitor:
                 jobs=[(j['meta']['id'],j['workspace']) for j in self.registry.jobs.values() if not j['meta'].get('draft') and (j['meta'].get('status') not in TERMINAL or j['meta']['id'] in final_scans or any(c.get('execution',{}).get('status')=='running' for c in j['meta'].get('processState',{}).get('cases',[])))]
             for ident,work in jobs:
                 if self.stop.is_set():return
+                if time.monotonic()<retry_at.get(ident,0):continue
                 try:self.scan(ident,work);self.errors.pop(ident,None)
+                except ScanLimit as error:
+                    retry_at[ident]=time.monotonic()+120;self.errors[ident]=str(error)
                 except (OSError,ValueError) as error:self.errors[ident]=str(error)[:300]
     def scan(self,ident,work=None):
         r=self.registry
         with r.lock:
             job=r._job(ident);work=Path(work or job['workspace']);round_=job['meta'].get('promptRevision',0)
         cases=[]
-        for c in discover_cases(work):
+        for c in discover_cases(work,latest_cache=self.latest_cache.setdefault(ident,{})):
             row={k:c[k] for k in ('caseRoot','meshReady','latestTime','execution')}
             row['savedFields']=bool(c['fields'])
             row['inputsPresent']=bool(c['inputs'])

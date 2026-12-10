@@ -13,6 +13,20 @@ class RenderingTests(unittest.TestCase):
         merged=merge_rendering(first,second)
         self.assertEqual(merged['scale'],[2,.5,1]);self.assertEqual(merged['fields']['T'],{'range':[1200,1400],'palette':'inferno'})
         reset=merge_rendering(merged,{'reset':True});self.assertEqual(reset['scale'],[1,1,1]);self.assertEqual(reset['fields'],{})
+    def test_recent_presets_offer_two_relevant_adjustments(self):
+        from rendering import apply_render_preset
+        p={}
+        def apply(patch):p['rendering']=apply_render_preset(p,patch)
+        apply({'scale':[1,1,.2],'palette':'inferno'})
+        self.assertEqual(p['tuningControls'],['palette','scaleZ'])
+        scale_revision=p['styleEditVersions']['scaleZ']
+        apply({'fields':{'T':{'palette':'gray'}}})
+        self.assertEqual(p['tuningControls'],['palette','scaleZ'])
+        self.assertEqual(p['styleEditVersions']['scaleZ'],scale_revision)
+        apply({'reset':True})
+        self.assertEqual(p['tuningControls'],[])
+        self.assertGreater(p['styleEditVersions']['scaleZ'],scale_revision)
+
     def test_arbitrary_valid_colors_and_reverse_are_supported(self):
         style={'palette':[[0,'#123456'],[.3,'#fedcba'],[1,'#000000']],'background':'#ffffff','opacity':.4,'reversePalette':True}
         self.assertEqual(validate_rendering(style),style)

@@ -3,3 +3,7 @@
 - id: agent-presets
   config:
     default: standard
+
+- insert:
+    - id: mandifuel-deployment-bootstrap
+      name: /home/lwz/.config/mandifuel-web/bootstrap.mjs

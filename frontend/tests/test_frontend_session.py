@@ -70,7 +70,7 @@ class FrontendSessionTests(unittest.TestCase):
         def fields(ident,view):
             return {'frames':[{'time':1,'fields':{'T':[300,300]}},
                               {'time':10,'fields':{'T':[310,320] if view=='b' else [410,430]}}]}
-        with patch.object(self.r,'public',return_value=public),patch.object(self.r,'fields',side_effect=fields):
+        with patch.object(self.r,'public',return_value=public),patch.object(self.r,'_view_bundle',side_effect=lambda job,view:{'data':fields(self.ident,view)}):
             self.assertEqual(snapshot(self.d,self.ident,'model','a')['fieldFacts'],
                              [{'id':'T','time':1,'min':300,'max':300,'uniform':True}])
             self.assertEqual(snapshot(self.d,self.ident,'model','b')['fieldFacts'],

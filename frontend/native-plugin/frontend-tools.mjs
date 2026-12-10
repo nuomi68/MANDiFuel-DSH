@@ -5,7 +5,7 @@ const object=(properties={},required=[])=>({type:'object',properties,required,ad
 export const TOOL_SCHEMAS={
  ui_read_skill:object({resource:{type:'string'}}),
  ui_calculator:object({case:{type:'string'},candidate:{type:'string'},components:{type:'array',items:{type:'object'}},version:{type:'integer'}},['case']),
- ui_inspect:object({target:{type:'string',enum:['page','main','aside','settings','model','data','capabilities','evidence']},node:{type:'string'}},['target']),
+ ui_inspect:object({target:{type:'string',enum:['page','main','aside','settings','model','data','capabilities']},node:{type:'string'}},['target']),
  ui_apply:object({expectedRevision:{type:'string'},operations:{type:'array',items:{type:'object'}},datasets:{type:'object'},update:{type:'object'}},['expectedRevision']),
  ui_wait_for_render:object({timeoutMs:{type:'integer'},verifySelection:{type:'boolean'}}),
 };
@@ -63,7 +63,7 @@ export function attachFrontendTools(agent,{id,call,current,session}){
     throw new Error(message);
    }
    session.toolCalls=calls;
-   const target={page:'页面布局',main:'主栏',aside:'侧栏',settings:'显示设置',model:'物理场',data:'结果数据',capabilities:'可用组件',evidence:'核查证据'}[args.target];
+   const target={page:'页面布局',main:'主栏',aside:'侧栏',settings:'显示设置',model:'物理场',data:'结果数据',capabilities:'可用组件'}[args.target];
    const activity={ui_read_skill:'读取展示规范',ui_inspect:'检查'+(target||'页面'),ui_apply:'提交界面调整',ui_wait_for_render:'核对浏览器渲染回执',ui_calculator:args.components?'更新计算器结果组件':'读取计算器契约'};
    if(session.reportActivity)await session.reportActivity(activity[name]);
    if(!current()||session.closed||exec.signal.aborted)throw new Error('前端操作会话已失效');

@@ -1,6 +1,6 @@
+import {mountLayoutRequest} from './layout-request.js';
 import {SimulationApp} from './simulation-app.js';
 import {readbackSections,receiptFor,caseParameterSections} from './model-parameters.js';
-import {EvidenceBrowser} from './evidence-browser.js';
 import {ModelViewer} from './model-viewer.js';
 import {gradient,stops,showScaleControls} from './render-style.js';
 import {compileProgram,bindStyle,bindOptions,bindField,meshContext} from './render-program.js';
@@ -21,7 +21,7 @@ import {checkLinkedSelection} from './selection-check.js';
 const BASE='/workbench';
 const browserId=crypto.randomUUID();
 let checkingSelection=false;
-let settingsPlacementKey=null,frontendObserver=null,presentationActivity=null,evidenceBrowser=null,selectionIntent=0;
+let settingsPlacementKey=null,frontendObserver=null,presentationActivity=null,selectionIntent=0;
 
 const $=id=>document.getElementById(id);
 const els=Object.fromEntries([...document.querySelectorAll('[id]')].map(el=>[el.id,el]));
@@ -30,9 +30,20 @@ const state={task:null,view:null,field:null,parameters:{},frame:0,cut:false,mesh
 try{const saved=JSON.parse(localStorage.getItem(storageKey)||'null');if(saved&&typeof saved==='object'){for(const key of ['task','view','field','frame','cut','mesh','cutAngle','axialScale','scale','scaleX','scaleY','scaleZ','palette','reversePalette','opacity','background','wireColor','colorMin','colorMax','extrema','cameraView','displayMode','sliceAxis','slicePosition','compare','compareField','aspectMode','rotation','run','panel'])if(key in saved)state[key]=saved[key];}}catch{}
 state.cut=state.cut===true;state.mesh=state.mesh===true;state.cutAngle=clamp(Number.isFinite(Number(state.cutAngle))?Number(state.cutAngle):90,0,180);state.axialScale=clamp(Number(state.axialScale)||0.16,0.08,1);state.scale=['frame','custom'].includes(state.scale)?state.scale:'fixed';
 let dsh=null,execution=null,delivery=null,loadedVersion=null,model=null,presentationKey=null,studyPanel=null,studyData=null,studyKey=null,pendingStudyTime=null,adaptive=null;
+const syncLayoutRequest=mountLayoutRequest(els['layout-request'],async(id,request)=>{
+ if(!dsh?.token)throw Error('连接尚未就绪，请稍后重试。');
+ const response=await fetch(BASE+'/api/tasks/'+id+'/layout-request',{method:'POST',credentials:'same-origin',
+  headers:{'Content-Type':'application/json','X-Workbench-Token':dsh.token},body:JSON.stringify(request),signal:AbortSignal.timeout(15000)
+ }).catch(()=>{throw Error('连接中断，请重试提交。');});
+ if(response.redirected)throw Error('登录已过期，请重新登录。');
+ const result=await response.json();
+ if(!response.ok)throw Error(result.error||'提交失败，请重试。');
+ dsh.receive(result.task);
+});
 const studyCache=new Map(),studySelections=new Map();
 const customRanges=new Map();
 const overrides=new Map();let renderingKey=null,parameterKey=null,programSource=null,displayProgram=null,parameterSyncTimer=null;const programBoundsCache=new WeakMap();let viewDirectiveKey=null,selectedViewDirectiveKey=null,pendingCamera={},cameraDirectiveRevision=0,cameraPresetRevision=0,viewerSyncTimer=null,pendingViewerObservation=null;
+const seenStyleEdits=new Map();
 const renderIds=['scaleX','scaleY','scaleZ','palette','reversePalette','opacity','background','wireColor','colorMin','colorMax','scale'];
 function renderingBindings(){const r=task?.presentation?.rendering||{};return{scaleX:r.scale?.[0],scaleY:r.scale?.[1],scaleZ:r.scale?.[2],palette:r.palette,reversePalette:r.reversePalette,opacity:r.opacity,background:r.background,wireColor:r.wireColor};}
 function renderStyle(id=state.field){
@@ -48,7 +59,7 @@ function applyProgramOptions(){
  const apply=options=>{
   for(const key of ['field','compareField'])if(fields.kind!=='mesh'&&options[key]!==undefined&&!model.fields.some(f=>f.id===options[key]))throw new Error('显示选项引用了不存在的字段：'+options[key]);
   if(options.displayMode==='slice'&&(model.shape!=='mesh'||model.supportsSlice===false))throw new Error('当前视图没有内部切片拓扑，请使用原始网格视图');
-  if((options.revolve!==undefined||options.revolveAngle!==undefined)&&!rotationAvailable())throw new Error('当前网格没有可旋转的二维轴对称截面');
+  if((options.revolve!==undefined||options.revolveAngle!==undefined)&&!rotationAvailable())throw new Error('当前网格缺少可验证的旋转截面');
   for(const[key,value]of Object.entries(options)){if(fields.kind==='mesh'&&['field','compareField','time'].includes(key))continue;if(key==='revolve')state.rotation.enabled=value;else if(key==='revolveAngle')state.rotation.angle=value;else if(!['time','zoom','yaw','tilt','view'].includes(key))state[key]=value;}
   if(fields.kind!=='mesh'&&options.time!==undefined){if(!fields.frames?.length)throw new Error('当前没有保存的时间帧');state.frame=nearestFrame(fields.frames,options.time);}
  };
@@ -97,14 +108,13 @@ function syncAdaptiveUI(){
   savedFieldsReady:!!selectedFields?.frames?.length,
   viewIndex:selectedTask?.views?.map(v=>[v.id,v.kind,v.caseRoot,v.version]),
   getAppTable:source=>application.table(source),selectAppRun:id=>application.select(id),
-  dataKey:JSON.stringify([application.spec?.version,application.history.length,application.selected,currentVersion,selectedTask?.study?.version,selectedTask?.deliveryVersion,evidenceBrowser?.data?.revision,state.panel,state.field,state.frame,state.view,state.run]),
+  dataKey:JSON.stringify([application.spec?.version,application.history.length,application.selected,currentVersion,selectedTask?.study?.version,selectedTask?.deliveryVersion,state.panel,state.field,state.frame,state.view,state.run]),
   state:{...state},parameters:{...state.parameters},bounds:model?programContext():{},time:frame()?.time,timeUnit:model?.timeUnit,
   interactions:selectedTask?.presentation?.interactions||[],interactionRevision:selectedTask?.presentation?.interactionRevision||0,
   modelHidden:selectedTask?.modelExpected===false,
   controls:availableControls().map(c=>({...c,options:c.id==='view'?viewOptions(c):c.id==='compareField'?(model?.fields||[]).map(f=>({value:f.id,label:f.label})):c.options})),
   getStudyData:async()=>studyData||await api(`/api/tasks/${selectedTask.id}/study`),
   study:studyData,
-  evidenceClaims:evidenceBrowser?.map||new Map(),evidenceState:evidenceBrowser?.data?.state||'pending',openEvidence:id=>evidenceBrowser.open(id),evidenceRevision:evidenceBrowser?.data?.revision,
   imageURL:file=>`${BASE}/api/tasks/${selectedTask.id}/ui-image?file=${encodeURIComponent(file)}&revision=${selectedTask.presentation?.uiRevision||0}`,
   hasStudy:!!selectedTask?.study,
   getDataset:id=>api(`/api/tasks/${selectedTask.id}/ui-data?dataset=${encodeURIComponent(id)}&revision=${selectedTask.presentation?.uiRevision||0}`),
@@ -158,7 +168,7 @@ async function applyUIAction(action){
  }
  if(action.type!=='view')throw new Error('未注册的界面动作');
  const intent=action.intent??++selectionIntent,current=()=>task?.id===ident&&intent===selectionIntent;
- const next=action.state;
+ const next={...action.state};
  if(next.view&&task.study&&!currentViews().some(v=>v.id===next.view)){
   const owners=studyData?.runs.filter(run=>run.viewIds.includes(next.view))||[];
   if(owners.length!==1)throw new Error('联动视图没有唯一工况');
@@ -172,7 +182,12 @@ async function applyUIAction(action){
  if(!fields||!model)await loadCurrentFields();
  if(!current())return;
  if(!fields||!model)throw new Error('当前任务尚无模型结果');
- for(const key of Object.keys(next))if(viewOptionBound(key))throw new Error('该选项由参数联动控制，请更新对应参数：'+key);
+ const bound=bindOptions(currentProgram(),state.parameters,programContext());
+ for(const key of Object.keys(next)){
+  if(!Object.hasOwn(bound,key))continue;
+  if(next[key]!==bound[key])throw new Error('该选项由参数联动控制，请更新对应参数：'+key);
+  delete next[key];
+ }
  if(next.time!==undefined){if(!fields.frames?.length)throw new Error('当前没有保存的时间帧');const index=action.exactTime?fields.frames.findIndex(f=>f.time===next.time):nearestFrame(fields.frames,next.time);if(index<0)throw new Error('模型更新后缺少请求的保存帧');state.frame=index;}
  const camera={};for(const[key,value]of Object.entries(next)){
   if(['zoom','yaw','tilt'].includes(key))camera[key]=value;
@@ -185,8 +200,12 @@ async function applyUIAction(action){
 let rotationSource=null;
 function sourceMesh(){const data=rotationSource||fields;return data?.kind==='mesh'?data.mesh:data?.meshes?.[data.frames?.[state.frame]?.mesh];}
 function rotationAvailable(){return !!rotationProfile(sourceMesh());}
-function rotationActive(){return rotationAvailable()&&state.rotation?.enabled===true;}
-function displayGeometry(){return !rotationAvailable()?model?.geometry:rotationActive()?`轴对称旋转重建（${state.rotation.angle}°）`:model?.reconstruction?'二维截面':model?.geometry;}
+function rotationActive(){return rotationAvailable()&&state.rotation?.enabled===true&&state.displayMode!=='slice';}
+function visibleSweep(){
+ const angle=state.rotation.angle;
+ return state.cut&&sourceMesh()?.wedgeGeometry&&sourceMesh().dimensionality===1?Math.min(angle,360-state.cutAngle):angle;
+}
+function displayGeometry(){return !rotationAvailable()?model?.geometry:rotationActive()?`轴对称旋转重建（${visibleSweep()}°）`:model?.reconstruction?'二维截面':model?.geometry;}
 function parameterDisplayValue(row){
  if(rotationAvailable()){
   if(/旋转.*角度/.test(row.label))return rotationActive()?state.rotation.angle+(row.unit?'':'°'):'未启用';
@@ -194,13 +213,13 @@ function parameterDisplayValue(row){
  }
  return row.value;
 }
-function renderedMesh(){const mesh=sourceMesh();return !rotationAvailable()?mesh:rotationActive()?revolveMesh(mesh,state.rotation.angle):meridionalMesh(mesh);}
+function renderedMesh(){const mesh=sourceMesh();return !rotationAvailable()?mesh:rotationActive()?revolveMesh(mesh,visibleSweep()):state.displayMode==='slice'&&!mesh.reconstruction?mesh:meridionalMesh(mesh);}
 async function rotationData(data,meta,version){
  if(!meta.reconstruction||rotationProfile(data.meshes?.[data.frames?.[0]?.mesh]))return data;
  // Older revolved deliveries can omit tiny, degenerate cap faces. Use the
  // matching real raw mesh instead of guessing those missing cell boundaries.
  const ident=task.id,ids=meta.fields.map(f=>f.id).join('|');
- const candidates=currentViews().filter(v=>v.id!==state.view&&v.kind===activeView()?.kind&&v.task.shape==='mesh'&&!v.task.reconstruction&&v.task.dimensionality===2&&v.task.cells===meta.cells&&v.task.fields.map(f=>f.id).join('|')===ids);
+ const candidates=currentViews().filter(v=>v.id!==state.view&&v.kind===activeView()?.kind&&v.task.shape==='mesh'&&!v.task.reconstruction&&[1,2].includes(v.task.dimensionality)&&v.task.cells===meta.cells&&v.task.fields.map(f=>f.id).join('|')===ids);
  for(const view of candidates){
   let raw;try{raw=await cached(fieldCache,ident,`fields?view=${encodeURIComponent(view.id)}`,`${ident}:${view.version}:${view.id}`);}catch{continue;}
   if(task?.id!==ident||version!==modelLoadKey())return data;
@@ -241,7 +260,7 @@ function availableControls(){
   if(c.parameter)return true;
   if(Object.hasOwn(currentProgram()?.options||{},c.id)||Object.hasOwn(currentProgram()?.style||{},c.id))return false;
   if(['compare','compareField'].includes(c.id))return variables.length>1;
-  if(['scale','colorMin','colorMax'].includes(c.id))return variables.length>0;
+  if(['scale','colorMin','colorMax','palette','reversePalette'].includes(c.id)&&!variables.length)return false;
   if(['palette','reversePalette'].includes(c.id)&&Object.hasOwn(currentProgram()?.fields?.[state.field]||{},c.id))return false;
   if(c.id==='axialScale')return m?.shape==='rod';
   if(['displayMode','sliceAxis','slicePosition'].includes(c.id))return !rotationActive()&&m?.shape==='mesh'&&m?.supportsSlice!==false;
@@ -251,18 +270,26 @@ function availableControls(){
  }).map(c=>c.id==='cameraView'&&!c.parameter?{...c,default:c.default==='3d'?'auto':c.default,options:c.options?.filter(o=>o.value!=='3d')}:c);
 }
 function currentReceipt(){return receiptFor(task?.inputReceipts,activeView()?.caseRoot);}
-function applyPresentation(){const receipt=currentReceipt();const key=task?`${task.id}:${task.presentationVersion||0}:${state.view||''}:${receipt?.modifiedNs||receipt?.bytes||''}`:null;if(key===presentationKey){syncAdaptiveUI();return;}presentationKey=key;const nextParameters=JSON.stringify([task?.id,task?.presentation?.parameterRevision||0,(task?.presentation?.controls||[]).filter(c=>c.parameter)]);if(nextParameters!==parameterKey){clearTimeout(parameterSyncTimer);parameterKey=nextParameters;state.parameters=Object.fromEntries((task?.presentation?.controls||[]).filter(c=>c.parameter).map(c=>[c.id,task?.presentation?.parameterValues?.[c.id]??c.default]));}const nextRendering=JSON.stringify([task?.id,task?.presentation?.renderingRevision||0,task?.presentation?.rendering||{}]);if(nextRendering!==renderingKey){renderingKey=nextRendering;for(const name of overrides.keys())if(renderIds.some(id=>name.endsWith(':'+id)))overrides.delete(name);Object.assign(state,{scale:'fixed',scaleX:1,scaleY:1,scaleZ:1,palette:'coolwarm',reversePalette:false,opacity:1,background:'#fbfbfc',wireColor:'#5b6472',colorMin:0,colorMax:1});for(const[id,value]of Object.entries(renderingBindings()))if(value!==undefined)state[id]=value;}for(const c of availableControls()){if(c.parameter)continue;const name=`${task.id}:${state.view}:${c.id}`;if(c.id!=='view'){if(overrides.has(name))state[c.id]=overrides.get(name);else if(renderingBindings()[c.id]!==undefined)state[c.id]=renderingBindings()[c.id];else if(c.default!==undefined)state[c.id]=c.default;}}els['cut-button'].hidden=!availableControls().some(c=>c.id==='cut');syncViewerShortcuts();if(!fields&&task?.presentation?.parameters?.length){document.querySelector('.result-bar').hidden=false;document.querySelector('.result-metrics').hidden=true;els['parameters-button'].disabled=false;}if(els.drawer.open&&drawerView==='parameters')renderParameters();if(els.drawer.open&&drawerView==='settings')renderSettings();if(fields&&loadedVersion?.endsWith(`:${state.view||''}`))refresh();syncAdaptiveUI();}
-function values(id=state.field){return fields.series?fields.frames[state.frame].fields[id]:fields[id];}
+function applyPresentation(){const receipt=currentReceipt();const key=task?`${task.id}:${task.presentationVersion||0}:${state.view||''}:${receipt?.modifiedNs||receipt?.bytes||''}`:null;if(key===presentationKey){syncAdaptiveUI();return;}presentationKey=key;const nextParameters=JSON.stringify([task?.id,task?.presentation?.parameterRevision||0,(task?.presentation?.controls||[]).filter(c=>c.parameter)]);if(nextParameters!==parameterKey){clearTimeout(parameterSyncTimer);parameterKey=nextParameters;state.parameters=Object.fromEntries((task?.presentation?.controls||[]).filter(c=>c.parameter).map(c=>[c.id,task?.presentation?.parameterValues?.[c.id]??c.default]));}const nextRendering=JSON.stringify([task?.id,task?.presentation?.renderingRevision||0,task?.presentation?.rendering||{}]);if(nextRendering!==renderingKey){renderingKey=nextRendering;const stamps=task.presentation?.styleEditVersions||{},before=seenStyleEdits.get(task.id);
+ if(before){
+  for(const id of renderIds)if(before[id]!==stamps[id]){
+   for(const name of overrides.keys())if(name.startsWith(task.id+':')&&name.endsWith(':'+id))overrides.delete(name);
+  }
+ }
+ seenStyleEdits.set(task.id,stamps);Object.assign(state,{scale:'fixed',scaleX:1,scaleY:1,scaleZ:1,palette:'coolwarm',reversePalette:false,opacity:1,background:'#fbfbfc',wireColor:'#5b6472',colorMin:0,colorMax:1});for(const[id,value]of Object.entries(renderingBindings()))if(value!==undefined)state[id]=value;}
+ for(const id of renderIds){const name=task.id+':'+state.view+':'+id;if(overrides.has(name))state[id]=overrides.get(name);}
+ for(const c of availableControls()){if(c.parameter)continue;const name=`${task.id}:${state.view}:${c.id}`;if(c.id!=='view'){if(overrides.has(name))state[c.id]=overrides.get(name);else if(renderingBindings()[c.id]!==undefined)state[c.id]=renderingBindings()[c.id];else if(c.default!==undefined)state[c.id]=c.default;}}els['cut-button'].hidden=!availableControls().some(c=>c.id==='cut');syncViewerShortcuts();if(!fields&&task?.presentation?.parameters?.length){document.querySelector('.result-bar').hidden=false;document.querySelector('.result-metrics').hidden=true;els['parameters-button'].disabled=false;}if(els.drawer.open&&drawerView==='parameters')renderParameters();if(els.drawer.open&&drawerView==='settings')renderSettings();if(fields&&loadedVersion?.endsWith(`:${state.view||''}`))refresh();syncAdaptiveUI();}
+function values(id=state.field){return frame()?.fields?.[id]??fields[id];}
 function frame(){return fields?.frames?.[state.frame];}
 function timeText(){return frame()?`${clock(frame().time)} ${model?.timeUnit||'s'}`:'稳态';}
 function mergeTask(meta){if(meta.draft)return;const i=tasks.findIndex(t=>t.id===meta.id);if(i<0)tasks.unshift(meta);else tasks[i]={...tasks[i],...meta};if(task?.id===meta.id){const directive=meta.presentation?.viewState||{},selectionKey=JSON.stringify([meta.id,meta.presentation?.viewStateRevision||0,directive]);if(directive.view&&selectionKey!==selectedViewDirectiveKey&&meta.views?.some(v=>v.id===directive.view)){selectedViewDirectiveKey=selectionKey;state.view=directive.view;overrides.set(`${meta.id}:viewPinned`,true);}if(!meta.study&&meta.defaultView&&meta.defaultView!==task.defaultView&&!overrides.has(`${meta.id}:viewPinned`))state.view=meta.defaultView;if(!meta.study&&!task.resultReady&&meta.resultReady){const current=(meta.views||[]).find(v=>v.id===state.view);if(current?.kind==='mesh')state.view=(meta.views||[]).find(v=>v.kind==='results'&&v.caseRoot===current.caseRoot)?.id||meta.defaultView;}task={...task,...meta};}taskMenu();updateHeading();applyPresentation();}
-function updateHeading(){evidenceBrowser?.setTask(task);presentationActivity?.update(task);document.title=(task?.title||'OFFBEAT')+' · 计算工作台';execution?.setTask(task);delivery?.setTask(task);els['task-title'].textContent=task?.title||'新任务';els['process-button'].disabled=!task;els['task-picker'].disabled=!tasks.length;
+function updateHeading(){syncLayoutRequest(task);presentationActivity?.update(task);document.title='MANDiFuel';execution?.setTask(task);delivery?.setTask(task);els['task-title'].textContent=task?.title||'新任务';els['process-button'].disabled=!task;els['task-picker'].disabled=!dsh?.token;els['task-picker'].setAttribute('aria-label',(task?.title||'新任务')+'，任务菜单');
  const summary=task?.progress?.summary||'';
  els['task-progress'].hidden=!summary;
  els['task-progress'].dataset.state=task?.status||'';
  if(els['progress-summary'].textContent!==summary)els['progress-summary'].textContent=summary;
  const step=task?.renderProgress?.current;
- els['render-progress'].hidden=!step;
+ els['render-progress'].hidden=!step||!!(task?.layoutRequest&&task.layoutRequest.revision===task.presenter?.displayRequestRevision);
  els['render-progress'].dataset.state=step?.state||'';
  if(els['render-step'].textContent!==(step?.label||''))els['render-step'].textContent=step?.label||'';
  syncBuildOption();
@@ -282,7 +309,20 @@ function positionMenu(menu,anchor,align='left'){if(!menu.matches(':popover-open'
 for(const [menu,anchor,alignment] of [[els['task-menu'],els['task-picker'],'left'],[els['export-menu'],els['export-button'],'right']])menu.addEventListener('toggle',()=>positionMenu(menu,anchor,alignment));
 window.addEventListener('resize',()=>{positionMenu(els['task-menu'],els['task-picker']);positionMenu(els['export-menu'],els['export-button'],'right');});
 
-function taskMenu(){els['task-menu-items'].innerHTML=tasks.map(t=>`<button class="menu-item ${t.id===state.task?'current':''}" data-select-task="${t.id}">${icon(t.shape==='rod'?'rod':'sphere')}<span class="menu-task-name">${escape(t.title)}</span><span>${statusLabel[t.status]||'等待执行'}</span></button>`).join('');}
+let menuMarkup='';
+function taskMenu(){
+ const recent=tasks.slice(0,6),list=els['task-menu-items'];
+ els['task-history'].hidden=recent.length===0;
+ els['all-tasks-menu'].hidden=tasks.length<=recent.length;
+ const markup=recent.map(t=>{
+  const current=t.id===state.task;
+  return `<button type="button" class="menu-item ${current?'current':''}" data-select-task="${escape(t.id)}" ${current?'aria-current="true"':''}>${icon(current?'check':t.shape==='rod'?'rod':'sphere')}<span class="menu-task-name">${escape(t.title)}</span><span>${statusLabel[t.status]||'等待执行'}</span></button>`;
+ }).join('');
+ if(markup===menuMarkup)return;
+ const focused=list.contains(document.activeElement)?document.activeElement.dataset.selectTask:null;
+ list.innerHTML=menuMarkup=markup;
+ if(focused)([...list.children].find(row=>row.dataset.selectTask===focused)||els['new-task-button']).focus();
+}
 async function loadCurrentFields(){
  if(task?.study&&state.panel==='model'&&!activeView()){emptyModel();return;}
  if(!task?.modelReady&&!task?.resultReady||!activeView())return;const targetTime=pendingStudyTime&&pendingStudyTime.task===task.id&&pendingStudyTime.run===state.run?pendingStudyTime:frame()&&model?{time:frame().time,unit:model.timeUnit||'s'}:null;const ident=task.id,view=activeView();state.view=view?.id||null;applyPresentation();const version=modelLoadKey();if(loadedVersion===version)return;
@@ -292,17 +332,30 @@ async function loadCurrentFields(){
  if(fieldRun&&!appField?.data?.frames?.length)throw Error('所选复算工况缺少已保存的物理场');
  const data=appField?.data||await cached(fieldCache,ident,'fields'+(state.view?`?view=${encodeURIComponent(state.view)}`:''),version);if(task?.id!==ident||version!==modelLoadKey()||loadedVersion===version)return;
  const nextModel=appField?{...appField.task,id:task.id}:displayModel(),rotation=appField?null:await rotationData(data,nextModel,version);if(task?.id!==ident||version!==modelLoadKey())return;
- stop();if(fields?.kind==='mesh'&&data.kind!=='mesh')viewDirectiveKey=null;fields=data;model=nextModel;rotationSource=rotation;loadedVersion=version;const geometryOnly=data.kind==='mesh',rotationKey=task.id+':'+state.view;if(state.rotation?.key!==rotationKey)state.rotation={key:rotationKey,enabled:!!model.reconstruction,angle:model.reconstruction?.angle||270};state.rotation.angle=clamp(Number(state.rotation.angle)||270,1,360);
+ stop();if(fields?.kind==='mesh'&&data.kind!=='mesh')viewDirectiveKey=null;fields=data;model=nextModel;rotationSource=rotation;loadedVersion=version;const geometryOnly=data.kind==='mesh',rotationKey=task.id+':'+state.view;const firstMesh=geometryOnly?data.mesh:data.meshes?.[data.frames?.[0]?.mesh];
+ const radialSection=firstMesh?.dimensionality===1&&!!firstMesh.wedgeGeometry&&!!rotationProfile(firstMesh);
+ if(state.rotation?.key!==rotationKey||(radialSection&&state.rotation.radialSection===undefined)){
+  state.rotation={key:rotationKey,enabled:radialSection||!!model.reconstruction,angle:model.reconstruction?.angle||(radialSection?360:270),radialSection};
+ }state.rotation.angle=clamp(Number(state.rotation.angle)||270,1,360);
  if(!geometryOnly){if(!model.fields.some(x=>x.id===state.field))state.field=model.fields[0].id;state.frame=followLatest?data.frames.length-1:targetTime?(targetTime.unit===(model.timeUnit||'s')?nearestFrame(data.frames,targetTime.time):0):clamp(Number.isInteger(state.frame)?state.frame:0,0,data.frames.length-1);pendingStudyTime=null;}
  els['field-select'].innerHTML=geometryOnly?'<option>网格预览</option>':model.fields.map(f=>`<option value="${escape(f.id)}">${escape(f.label)}</option>`).join('');if(!geometryOnly)els['field-select'].value=state.field;
  if(!geometryOnly){if(!model.fields.some(f=>f.id===state.compareField))state.compareField=model.fields.find(f=>f.id!==state.field)?.id||state.field;els['compare-field-select'].innerHTML=model.fields.map(f=>`<option value="${escape(f.id)}">${escape(f.label)}</option>`).join('');els['compare-field-select'].value=state.compareField;}
  els['field-select'].disabled=geometryOnly;els['export-button'].disabled=false;els['export-field'].disabled=geometryOnly;els['parameters-button'].disabled=false;els['empty-model'].hidden=true;els['model-stage'].classList.remove('unready');els['model-stage'].classList.toggle('mesh-preview',geometryOnly);document.querySelector('.result-bar').hidden=false;document.querySelector('.result-metrics').hidden=geometryOnly;
  const sequence=!geometryOnly&&data.frames.length>1;els['time-panel'].hidden=!sequence;
- if(sequence){els['time-range'].max=data.frames.length-1;els['time-start'].textContent=`${clock(data.frames[0].time)} ${model.timeUnit||'s'}`;els['time-end'].textContent=`${clock(data.frames.at(-1).time)} ${model.timeUnit||'s'}`;}
+ if(sequence){
+  const coverage=data.timeCoverage;
+  const parts=['时间'];
+  if(Number.isInteger(coverage?.solverSteps))parts.push('求解 '+coverage.solverSteps+' 步');
+  if(Number.isInteger(coverage?.commonSavedFrames)&&coverage.commonSavedFrames>0){
+   parts.push('共同保存 '+coverage.commonSavedFrames+' 帧');
+   if(coverage.unexportedCount)parts.push('本视图 '+data.frames.length+' 帧');
+  }else parts.push('本视图 '+data.frames.length+' 帧');
+  els['timeline-coverage'].textContent=parts.join(' · ');
+  els['time-range'].max=data.frames.length-1;els['time-start'].textContent=`${clock(data.frames[0].time)} ${model.timeUnit||'s'}`;els['time-end'].textContent=`${clock(data.frames.at(-1).time)} ${model.timeUnit||'s'}`;}
  els['export-history'].hidden=geometryOnly||!data.frames?.some(f=>Number.isFinite(f.release));if(!geometryOnly)restoreCustomRange();refresh();remember();if(els.drawer.open&&drawerView==='settings')renderSettings();
 }
-function emptyModel(){fields=null;model=null;rotationSource=null;loadedVersion=null;viewer?.clear();compareViewer?.clear();els['model-stage'].classList.remove('comparing','mesh-preview');els['field-select'].innerHTML='<option value="">结果变量</option>';els['compare-field-select'].replaceChildren();els['model-canvas'].removeAttribute('data-field-mapping');for(const id of ['compare-canvas','compare-picker','compare-legend'])els[id].hidden=true;els['model-stage'].classList.add('unready');els['empty-model'].hidden=false;els['empty-model-label'].textContent=!task?'在右侧 DSH 描述计算任务':task.study?(activeRun()?.status==='failed'?'本组求解失败，未展示其他组的结果':activeRun()?.status==='completed'?'本组尚未交付模型':'本组模型尚未就绪'):task.status==='completed'?'本次任务尚无可显示的模型':task.status==='failed'?'查看 DSH 执行记录':'等待模型结果';els['field-select'].disabled=true;els['export-button'].disabled=true;els['parameters-button'].disabled=true;document.querySelector('.result-bar').hidden=!task?.presentation?.parameters?.length;document.querySelector('.result-metrics').hidden=true;els['parameters-button'].disabled=!task?.presentation?.parameters?.length&&!studyData;els['time-panel'].hidden=true;syncAdaptiveUI();}
-async function showTask(id){const selected=tasks.find(t=>t.id===id);if(!selected)return;const token=++loadToken;stop();closeMenus();if(els.drawer.open)els.drawer.close();if(state.task!==id){selectionIntent++;Object.assign(state,{field:null,compareField:null,pickedPoint:null,cut:false,mesh:false,compare:false,displayMode:'surface',cameraView:'auto',aspectMode:'physical',scale:'fixed',extrema:false,extremaMode:'both'});pendingCamera={};viewDirectiveKey=null;cameraDirectiveRevision++;cameraPresetRevision++;pendingStudyTime=null;state.frame=0;if(state.task)studySelections.set(state.task,{run:state.run,panel:state.panel});state.view=null;presentationKey=null;Object.assign(state,studySelections.get(id)||{run:null,panel:'overview'});}studyData=null;studyKey=null;task=selected;evidenceBrowser?.setTask(task);state.task=id;syncStudyChrome();emptyModel();updateHeading();taskMenu();els['loading-state'].hidden=false;els['viewer-error'].hidden=true;els.workspace.setAttribute('aria-busy','true');
+function emptyModel(){if(els['geometry-note'])els['geometry-note'].hidden=true;fields=null;model=null;rotationSource=null;loadedVersion=null;viewer?.clear();compareViewer?.clear();els['model-stage'].classList.remove('comparing','mesh-preview');els['field-select'].innerHTML='<option value="">结果变量</option>';els['compare-field-select'].replaceChildren();els['model-canvas'].removeAttribute('data-field-mapping');for(const id of ['compare-canvas','compare-picker','compare-legend'])els[id].hidden=true;els['model-stage'].classList.add('unready');els['empty-model'].hidden=false;els['empty-model-label'].textContent=!task?'在 DSH 中描述计算任务':task.study?(activeRun()?.status==='failed'?'本组求解失败，未展示其他组的结果':activeRun()?.status==='completed'?'本组尚未交付模型':'本组模型尚未就绪'):task.status==='completed'?'本次任务尚无可显示的模型':task.status==='failed'?'查看 DSH 执行记录':'等待模型结果';els['field-select'].disabled=true;els['export-button'].disabled=true;els['parameters-button'].disabled=true;document.querySelector('.result-bar').hidden=!task?.presentation?.parameters?.length;document.querySelector('.result-metrics').hidden=true;els['parameters-button'].disabled=!task?.presentation?.parameters?.length&&!studyData;els['time-panel'].hidden=true;syncAdaptiveUI();}
+async function showTask(id){const selected=tasks.find(t=>t.id===id);if(!selected)return;const token=++loadToken;stop();closeMenus();if(els.drawer.open)els.drawer.close();if(state.task!==id){selectionIntent++;Object.assign(state,{field:null,compareField:null,pickedPoint:null,cut:false,mesh:false,compare:false,displayMode:'surface',cameraView:'auto',aspectMode:'physical',scale:'fixed',extrema:false,extremaMode:'both'});pendingCamera={};viewDirectiveKey=null;cameraDirectiveRevision++;cameraPresetRevision++;pendingStudyTime=null;state.frame=0;if(state.task)studySelections.set(state.task,{run:state.run,panel:state.panel});state.view=null;presentationKey=null;Object.assign(state,studySelections.get(id)||{run:null,panel:'overview'});}studyData=null;studyKey=null;task=selected;state.task=id;syncStudyChrome();emptyModel();updateHeading();taskMenu();els['loading-state'].hidden=false;els['viewer-error'].hidden=true;els.workspace.setAttribute('aria-busy','true');
  try{await dsh.select(task);if(token!==loadToken)return;await syncTaskContent();remember();announce(`${task.title}，${statusLabel[task.status]||'已完成'}`);}catch(error){if(token===loadToken)showError(error.message);}finally{if(token===loadToken){els['loading-state'].hidden=true;els.workspace.setAttribute('aria-busy','false');}}
 }
 function showError(message){els['viewer-error'].textContent=message;els['viewer-error'].hidden=false;syncViewerState(message);}
@@ -315,8 +368,9 @@ function syncUniformLegend(legend,actual,unit){
 function refresh(){if(!task||!fields||!viewer||!model)return;if(state.pickedPoint&&(state.pickedPoint.view!==state.view||state.pickedPoint.time!==frame()?.time))state.pickedPoint=null;try{const programOptions=applyProgramOptions(),geometryOnly=fields.kind==='mesh',comparing=!geometryOnly&&state.compare&&model.fields.length>1;
  els['model-stage'].classList.toggle('comparing',comparing);for(const id of ['compare-canvas','compare-picker','compare-legend'])els[id].hidden=!comparing;
  const mesh=model.shape==='mesh'?renderedMesh():null,revolved=!!mesh?.reconstruction,geometry=displayGeometry(),displayedModel={...model,geometry,reconstruction:mesh?.reconstruction};
- const mode=state.cameraView==='auto'?(revolved?'3d':model.shape==='mesh'&&state.displayMode==='slice'?{x:'yz',y:'xz',z:'xy'}[state.sliceAxis]:mesh?.preferredView||model.preferredView||'3d'):state.cameraView;
- els['model-stage'].style.background=renderStyle().background;const render=(v,id)=>{v.setDisplayProgram(currentProgram(),state.parameters);v.setStyle(renderStyle(id));v.cut=state.cut&&!revolved&&(model.shape!=='mesh'||model.dimensionality!==1);v.mesh=state.mesh;v.cutAngle=state.cutAngle;v.axialScale=state.axialScale;v.displayMode=model.shape==='mesh'&&model.supportsSlice!==false?state.displayMode:'surface';v.sliceAxis=state.sliceAxis;v.slicePosition=state.slicePosition;v.aspectMode=state.aspectMode;if(v.cameraPresetRevision!==programOptions.cameraPresetRevision){v.camera.zoom=1;v.setView(mode,true);v.cameraPresetRevision=programOptions.cameraPresetRevision;}else v.setView(mode);v.setProgramCamera(programOptions);const key=`${task.id}:${state.view}:${modelVersion()}:${revolved?state.rotation.angle:'flat'}`;if(geometryOnly)v.setMeshPreview(displayedModel,mesh,key);else if(model.shape==='mesh')v.setNativeModel(displayedModel,mesh,values(id),range(id),`${key}:${frame().mesh}`);else v.setModel(model,sampler(fields.r,values(id)),range(id),key);v.setAnnotations(!geometryOnly&&state.extrema,!geometryOnly?values(id):[],model.fields?.find(f=>f.id===id)?.unit||'',fields.r,state.extremaMode);v.setSceneAnnotations(geometryOnly?null:currentProgram(),state.parameters,geometryOnly?{}:frame()?.fields||fields,model.fields||[],id,{mesh:fields.meshes?.[frame()?.mesh],view:state.view,boundarySamples:frame()?.boundarySamples});};
+ const note=els['geometry-note'];if(note){note.hidden=!revolved;note.textContent=revolved?`轴对称重建 · ${mesh.reconstruction.angle}°`:'';}
+ const mode=state.cameraView==='auto'?(revolved?(mesh.reconstruction.sourceDimension===1?['yz','xz','xy']['xyz'.indexOf(mesh.reconstruction.axis)]:'3d'):model.shape==='mesh'&&state.displayMode==='slice'?{x:'yz',y:'xz',z:'xy'}[state.sliceAxis]:mesh?.preferredView||model.preferredView||'3d'):state.cameraView;
+ els['model-stage'].style.background=renderStyle().background;const render=(v,id)=>{v.setDisplayProgram(currentProgram(),state.parameters);v.setStyle(renderStyle(id));v.cut=state.cut&&!revolved&&(model.shape!=='mesh'||model.dimensionality!==1);v.mesh=state.mesh;v.cutAngle=state.cutAngle;v.axialScale=state.axialScale;v.displayMode=!revolved&&model.shape==='mesh'&&model.supportsSlice!==false?state.displayMode:'surface';v.sliceAxis=state.sliceAxis;v.slicePosition=state.slicePosition;v.aspectMode=state.aspectMode;if(v.cameraPresetRevision!==programOptions.cameraPresetRevision){v.camera.zoom=1;v.setView(mode,true);v.cameraPresetRevision=programOptions.cameraPresetRevision;}else v.setView(mode);v.setProgramCamera(programOptions);const key=`${task.id}:${state.view}:${modelVersion()}:${revolved?mesh.reconstruction.angle:'flat'}`;if(geometryOnly)v.setMeshPreview(displayedModel,mesh,key);else if(model.shape==='mesh')v.setNativeModel(displayedModel,mesh,values(id),range(id),`${key}:${frame().mesh}`);else v.setModel(model,sampler(fields.r,values(id)),range(id),key);v.setAnnotations(!geometryOnly&&state.extrema,!geometryOnly?values(id):[],model.fields?.find(f=>f.id===id)?.unit||'',fields.r,state.extremaMode);v.setSceneAnnotations(geometryOnly?null:currentProgram(),state.parameters,geometryOnly?{}:frame()?.fields||fields,model.fields||[],id,{mesh:fields.meshes?.[frame()?.mesh],view:state.view,boundarySamples:frame()?.boundarySamples});};
  try{render(viewer,state.field);if(comparing){render(compareViewer,state.compareField);compareViewer.camera={...viewer.camera};compareViewer.draw();}else compareViewer?.clear();els['viewer-error'].hidden=true;}catch(error){showError(error.message);return;}
  els['cut-button'].disabled=model.shape==='mesh'&&state.displayMode==='slice';els['cut-button'].setAttribute('aria-pressed',String(state.cut));syncViewerShortcuts();
  if(geometryOnly){drawAxis();syncViewerState();syncAdaptiveUI();return;}
@@ -332,7 +386,7 @@ function stop(){if(interval){clearInterval(interval);interval=null;}els['play-bu
 function play(){if(!task||!fields?.frames||fields.frames.length<=1)return;if(interval){stop();remember();return;}if(state.frame===fields.frames.length-1)state.frame=0;refresh();els['play-button'].innerHTML=icon('pause');els['play-button'].setAttribute('aria-label','暂停时间序列');interval=setInterval(()=>{if(state.frame>=fields.frames.length-1){stop();remember();announce('已播放至最终时刻');return;}state.frame++;refresh();},500);}
 
 function openDrawer(view){
- if(!task&&view!=='tasks')return;stop();closeMenus();drawerView=view;els.drawer.dataset.view=view;drawerToken++;els['drawer-content'].removeAttribute('aria-busy');
+ if(!task&&view!=='tasks'&&!(view==='calculator'&&buildTask()))return;stop();closeMenus();drawerView=view;els.drawer.dataset.view=view;drawerToken++;els['drawer-content'].removeAttribute('aria-busy');
  const inspecting=['settings','parameters','calculator'].includes(view);
  els['drawer-title'].textContent={tasks:'计算任务',settings:'显示设置',parameters:'模型参数',calculator:'计算器',runs:'参数组'}[view];els['drawer-content'].replaceChildren();
  if(els.drawer.open&&els.drawer.matches(':modal')===inspecting)els.drawer.close();
@@ -342,6 +396,7 @@ function openDrawer(view){
 }
 function syncDrawerTriggers(){for(const view of ['settings','parameters','calculator'])els[view+'-button'].setAttribute('aria-expanded',String(els.drawer.open&&drawerView===view));}
 const buildChanges=new Set();
+const buildDrafts=new Map();
 function buildTask(){return task||(dsh?.defaultTask?.draft?dsh.defaultTask:null);}
 function syncBuildOption(){
  const selected=buildTask(),plan=selected?.calculatorRequest||{},pending=['waiting','building'].includes(plan.state);
@@ -350,11 +405,12 @@ function syncBuildOption(){
  const control=els['build-switch'];
  // Keep the existing application reachable from the same toolbar position.
  els['build-option'].hidden=existing&&!pending;
- const bound=!!(task&&application.key&&application.taskId===task.id);
+ const editing=buildDrafts.has(selected?.id);
  const readyPlan=plan.state==='ready'&&task?.views?.some(v=>v.id===plan.view);
- els['calculator-button'].hidden=!existing&&!readyPlan&&(!bound||selected?.status!=='completed');
+ els['calculator-button'].hidden=!existing&&!readyPlan&&!pending&&!editing;
  els['calculator-button'].textContent=existing||readyPlan?'打开计算器':'构建要求';
- control.checked=pending;
+ control.checked=pending||editing;
+ if(els['calculator-button'].hidden&&els.drawer.open&&drawerView==='calculator')els.drawer.close();
  control.disabled=!selected||!dsh?.token||buildChanges.has(selected.id)||(!pending&&['failed','stopped','interrupted'].includes(selected.status));
  const note=plan.state==='waiting'?(selected.status==='completed'?'等待可用的保存工况':'计算完成后生成'):plan.state==='building'?'正在生成':plan.state==='error'&&!sameCase?plan.message:'';
  if(els['build-status'].textContent!==note)els['build-status'].textContent=note;
@@ -368,14 +424,25 @@ async function setCalculatorEnabled(enabled){
  try{
   const response=await fetch(BASE+'/api/tasks/'+encodeURIComponent(id)+'/build-calculator',{method:'POST',headers:{'Content-Type':'application/json','X-Workbench-Token':dsh.token},
    body:JSON.stringify({enabled,requestId,view:enabled&&bound&&selected.status==='completed'?application.viewId:null,
-    request:(bound&&application.saved?.buildText?.trim())||'根据原任务选择主要可复算输入，保留相关物理场、曲线与结果。'})});
+    request:buildDrafts.get(id)?.trim()||'根据原任务选择主要可复算输入，保留相关物理场、曲线与结果。'})});
   const data=await response.json();if(!response.ok)throw Error(data.error||'无法更新生成设置');
   // SSE and this acknowledgement can arrive in either order.
-  const fresh=await api('/api/tasks/'+encodeURIComponent(id));dsh.receiveSnapshot(fresh);
+  const fresh=await api('/api/tasks/'+encodeURIComponent(id));buildDrafts.delete(id);dsh.receiveSnapshot(fresh);
  }catch(error){notify(error.message);}
  finally{buildChanges.delete(id);syncBuildOption();if(els.drawer.open&&drawerView==='calculator')renderCalculator();}
 }
-els['build-switch'].addEventListener('change',e=>void setCalculatorEnabled(e.target.checked));
+els['build-switch'].addEventListener('change',event=>{
+ const selected=buildTask();if(!selected)return;
+ if(event.target.checked){
+  const saved=localStorage.getItem('calculator-requirements:'+selected.id);
+  buildDrafts.set(selected.id,saved??(application.taskId===selected.id&&application.key?application.saved?.buildText||'':''));
+  syncBuildOption();openDrawer('calculator');
+ }else if(['waiting','building'].includes(selected.calculatorRequest?.state)){
+  void setCalculatorEnabled(false);
+ }else{
+  buildDrafts.delete(selected.id);syncBuildOption();
+ }
+});
 els['calculator-button'].addEventListener('click',async()=>{
  const plan=task?.calculatorRequest,id=task?.id;
  if(!application.spec&&plan?.state==='ready'&&plan.view!==activeView()?.id){
@@ -386,11 +453,18 @@ els['calculator-button'].addEventListener('click',async()=>{
 function renderCalculator(){
  const host=els['drawer-content'];
  if(application.spec){application.mount(host);return;}
- if(!application.key){host.textContent='请选择已保存的工况';return;}
- application.mountBuilder(host,task?.calculatorRequest,buildChanges.has(task?.id),setCalculatorEnabled);
+ const selected=buildTask();if(!selected)return;
+ const plan=selected.calculatorRequest||{};
+ application.mountBuilder(host,{
+  text:buildDrafts.get(selected.id)??plan.request??'',
+  onInput:value=>{buildDrafts.set(selected.id,value);localStorage.setItem('calculator-requirements:'+selected.id,value);},
+  pending:['waiting','building'].includes(plan.state),saving:buildChanges.has(selected.id),
+  unavailable:['failed','stopped','interrupted'].includes(selected.status)||(selected.status==='completed'&&application.key&&application.available===false),
+  message:plan.message||application.reason||'',onSubmit:setCalculatorEnabled
+ });
 }
 function toggleDrawer(view){if(els.drawer.open&&drawerView===view)els.drawer.close();else openDrawer(view);}
-function renderTasks(){els['drawer-content'].innerHTML=`<p class="drawer-note">${tasks.length} 个任务</p>`+tasks.map(t=>`<button class="task-card ${task.id===t.id?'current':''}" data-select-task="${t.id}"><span class="task-card-icon">${icon(t.shape==='rod'?'rod':'sphere')}</span><span><strong>${escape(t.title)}</strong><small>${statusLabel[t.status]||'已完成'}${t.cells?' · '+t.cells+' 单元':''}</small></span>${task.id===t.id?icon('check'):''}</button>`).join('');}
+function renderTasks(){els['drawer-content'].innerHTML=`<div class="task-list-actions"><span>${tasks.length} 个任务</span><button type="button" data-new-task class="text-button compact" ${dsh?.creating?'disabled':''}>${icon('plus')}新建任务</button></div>`+tasks.map(t=>`<button class="task-card ${task?.id===t.id?'current':''}" data-select-task="${t.id}"><span class="task-card-icon">${icon(t.shape==='rod'?'rod':'sphere')}</span><span><strong>${escape(t.title)}</strong><small>${statusLabel[t.status]||'已完成'}${t.cells?' · '+t.cells+' 单元':''}</small></span>${task?.id===t.id?icon('check'):''}</button>`).join('');}
 const receiptCache=new Map();
 async function renderParameters(){
  if(application.spec){++drawerToken;application.mount(els['drawer-content']);return;}
@@ -444,7 +518,7 @@ async function renderParameters(){
 }
 function viewOptions(control){const views=currentViews();if(!control.options?.length)return views.map(v=>({value:v.id,label:v.label}));const rows=[];for(const option of control.options){const exact=views.find(v=>v.id===option.value);if(exact){rows.push({value:exact.id,label:option.label});continue;}let matches=views.filter(v=>v.task.shape===option.value);const results=matches.filter(v=>v.kind==='results');if(results.length)matches=results;for(const v of matches)rows.push({value:v.id,label:matches.length===1?option.label:v.label});}return rows.length?[...new Map(rows.map(o=>[o.value,o])).values()]:views.map(v=>({value:v.id,label:v.label}));}
 function renderSettings(){
- const rows=availableControls().filter(c=>c.parameter||!model||!fields||!['mesh','cameraView','extrema','compare'].includes(c.id)).filter(c=>c.parameter||!['scaleX','scaleY','scaleZ'].includes(c.id)||showScaleControls(task?.presentation?.rendering,[state.scaleX,state.scaleY,state.scaleZ])).filter(c=>c.parameter||!['sliceAxis','slicePosition'].includes(c.id)||state.displayMode==='slice').filter(c=>c.parameter||c.id!=='compareField'||state.compare).filter(c=>c.parameter||!['colorMin','colorMax'].includes(c.id)||state.scale==='custom').filter(c=>c.parameter||!['cut','cutAngle'].includes(c.id)||state.displayMode!=='slice');
+ const rows=availableControls().filter(c=>c.parameter||!model||!fields||!['mesh','cameraView','extrema','compare'].includes(c.id)).filter(c=>c.parameter||!['scaleX','scaleY','scaleZ'].includes(c.id)||task?.presentation?.tuningControls?.includes(c.id)||showScaleControls(task?.presentation?.rendering,[state.scaleX,state.scaleY,state.scaleZ])).filter(c=>c.parameter||!['sliceAxis','slicePosition'].includes(c.id)||state.displayMode==='slice').filter(c=>c.parameter||c.id!=='compareField'||state.compare).filter(c=>c.parameter||!['colorMin','colorMax'].includes(c.id)||state.scale==='custom').filter(c=>c.parameter||!['cut','cutAngle'].includes(c.id)||state.displayMode!=='slice');
  els['drawer-title'].textContent='显示设置';
  renderParameterPanel(els['drawer-content'],groupSettingsControls(rows,adaptive?.settingsGroups||[],task?.presentation?.ui).map(c=>c.parameter?c:{...c,options:c.id==='view'?viewOptions(c):c.id==='compareField'?(model?.fields||[]).map(f=>({value:f.id,label:f.label})):c.options}),c=>c.parameter?state.parameters[c.id]:c.id==='view'?(state.view||task.defaultView):c.id==='palette'?renderStyle().palette:c.id==='reversePalette'?renderStyle().reversePalette:state[c.id]);
  if(model&&fields){if(!rows.length)els['drawer-content'].replaceChildren();els['drawer-content'].insertAdjacentHTML('afterbegin',viewerShortcuts()+rotationControls());syncViewerShortcuts();}
@@ -481,7 +555,15 @@ function exportCSV(history=false){if(adaptive?.active&&!history){try{download(ad
 async function exportImage(){if(adaptive?.active){try{download(await adaptive.image(),`${fileTitle()}_展示面板.png`);closeMenus();}catch(error){notify(error.message);}return;}if(task?.study&&state.panel==='overview'){try{const blob=await studyPanel.image();if(blob)download(blob,`${fileTitle()}_分析图.png`);}catch(error){notify(error.message);}closeMenus();return;}if(!task||!viewer||!fields)return;const compared=state.compare&&model.fields.length>1&&fields.kind!=='mesh',sources=compared?[viewer.screenshot(),compareViewer.screenshot()]:[viewer.screenshot()],width=sources.reduce((n,c)=>n+c.width,0),height=Math.max(...sources.map(c=>c.height)),out=document.createElement('canvas'),ctx=out.getContext('2d');out.width=width;out.height=height+110;ctx.fillStyle=renderStyle().background;ctx.fillRect(0,0,width,out.height);let x=0;for(let i=0;i<sources.length;i++){const source=sources[i];ctx.drawImage(source,x,0);ctx.fillStyle='#476a9c';ctx.font=`${Math.max(16,width/85)}px "Workbench CJK",system-ui`;ctx.fillText(task.title,x+20,height+30);if(fields.kind==='mesh'){ctx.fillText(`网格预览 · ${model.cells} 单元`,x+20,height+65);}else{const id=i?state.compareField:state.field,f=model.fields.find(v=>v.id===id),r=range(id);ctx.font=`${Math.max(12,width/115)}px "Workbench CJK",system-ui`;ctx.fillText(`${currentProgram()?.vertex?currentProgram().label+'（显示变换） · ':''}${rotationActive()||model.reconstruction?displayGeometry()+' · ':''}${displayScaleText()?displayScaleText()+' · ':''}${f.label} [${f.unit}] · ${timeText()}${state.aspectMode==='fit'&&viewer.viewMode!=='3d'?' · 坐标缩放':''}`,x+20,height+55);const g=ctx.createLinearGradient(x+20,0,x+source.width-20,0);const style=renderStyle(id);for(const[t,color]of stops(style.palette))g.addColorStop(style.reversePalette?1-t:t,color);ctx.fillStyle=g;ctx.fillRect(x+20,height+70,source.width-40,6);ctx.fillStyle='#7d94b7';ctx.fillText(fmt(r[0]),x+20,height+96);ctx.textAlign='right';ctx.fillText(fmt(r[1]),x+source.width-20,height+96);ctx.textAlign='left';}x+=source.width;}out.toBlob(blob=>{if(blob){download(blob,`${fileTitle()}_${compared?'compare':fields.kind==='mesh'?'mesh':state.field}.png`);notify('已导出模型截图');}else notify('截图导出失败，请重试。');},'image/png');closeMenus();}
 
 els['all-tasks-menu'].addEventListener('click',()=>openDrawer('tasks'));els['parameters-button'].addEventListener('click',()=>toggleDrawer('parameters'));els['settings-button'].addEventListener('click',()=>toggleDrawer('settings'));els['close-drawer'].addEventListener('click',()=>els.drawer.close());els.drawer.addEventListener('close',()=>{if(!els.drawer.open){drawerView=null;drawerToken++;syncDrawerTriggers();}});els.drawer.addEventListener('click',e=>{if(e.target!==els.drawer||!els.drawer.matches(':modal'))return;const box=els.drawer.getBoundingClientRect();if(e.clientX<box.left||e.clientX>box.right)els.drawer.close();});
-document.addEventListener('click',e=>{const button=e.target.closest('[data-select-task]');if(button)showTask(button.dataset.selectTask);});
+document.addEventListener('click',e=>{
+ if(e.target.closest('[data-new-task]')){
+  closeMenus();if(els.drawer.open)els.drawer.close();
+  if(dsh&&!dsh.creating)dsh.newTask().catch(error=>dsh.connectionError(error));
+  return;
+ }
+ const button=e.target.closest('[data-select-task]');
+ if(button){dsh?.toggle(true);void showTask(button.dataset.selectTask).catch(error=>showError(error.message));}
+});
 els['drawer-content'].addEventListener('click',e=>{
  const button=e.target.closest('[data-view-toggle],[data-camera-view],[data-view-action]');if(!button||button.disabled)return;
  if(button.dataset.viewToggle)setViewerOption(button.dataset.viewToggle,!state[button.dataset.viewToggle]);
@@ -564,9 +646,11 @@ async function verifySelection(id,request){
  }
  await fetch(BASE+'/api/tasks/'+id+'/selection-check-result',{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Workbench-Token':dsh.token},body:JSON.stringify({nonce:request.nonce,browserId,result})}).catch(()=>{});
 }
-async function loadTasks(){const list=await api('/api/tasks');tasks=list.filter(t=>!t.draft);if(!state.task&&list.some(t=>t.draft&&t.id===sessionStorage.getItem('workbench-draft')))return dsh.newTask();if(tasks.length)await showTask(tasks.some(t=>t.id===state.task)?state.task:tasks[0].id);else await dsh.newTask();}
+let linkedTask=new URLSearchParams(location.search).get('task');
+async function loadTasks(){const list=await api('/api/tasks');tasks=list.filter(t=>!t.draft);
+ if(linkedTask){const requested=linkedTask;linkedTask=null;if(tasks.some(t=>t.id===requested))return showTask(requested);}
+ if(!state.task&&list.some(t=>t.draft&&t.id===sessionStorage.getItem('workbench-draft')))return dsh.newTask(sessionStorage.getItem('workbench-draft'));if(tasks.length)await showTask(tasks.some(t=>t.id===state.task)?state.task:tasks[0].id);else await dsh.newTask();}
 async function init(){try{
- evidenceBrowser=new EvidenceBrowser({button:els['evidence-button'],dialog:els['evidence-dialog'],onData:()=>syncAdaptiveUI()});
  presentationActivity=new PresentationActivity(els['presentation-skeletons'],els['presentation-issue']);
  frontendObserver=new FrontendStateObserver({context:()=>({task,state,adaptive,modelReady:!!task&&loadedVersion===modelLoadKey(),style:task&&model&&fields?renderStyle():null}),send:(id,observation)=>{if(!checkingSelection&&dsh?.token)return fetch(`${BASE}/api/tasks/${id}/ui-state`,{method:'POST',credentials:'same-origin',headers:{'Content-Type':'application/json','X-Workbench-Token':dsh.token},body:JSON.stringify({...observation,browserId})}).catch(()=>{});}});
  adaptive=new AdaptiveUI({host:els['adaptive-ui'],aside:els['adaptive-aside'],model:els['model-content'],onAction:applyUIAction,onRun:selectStudyRun,onControlInput:handleControlInput,onControlChange:handleControlChange,onRendered:()=>{syncAdaptiveChrome();presentationActivity.update(task);frontendObserver.schedule();},getModelImage:()=>viewer?.screenshot(),onObserve:()=>frontendObserver.schedule()});

@@ -3,7 +3,7 @@ import {bestHistory} from './study-math.js';
 
 export function nearestCell(mesh,point){
  const centres=mesh?.cellCenters;if(!centres?.length)throw new Error('测点需要真实单元中心');
- const axis=mesh.reconstruction?.type==='axisymmetric-revolve'?'xyz'.indexOf(mesh.reconstruction.axis):-1,radial=[0,1,2].filter(i=>i!==axis);
+ const axis='xyz'.indexOf(mesh.reconstruction?.axis||mesh.wedgeGeometry?.axis||'-'),radial=[0,1,2].filter(i=>i!==axis);
  let distance=Infinity,index=-1;
  for(let i=0;i<centres.length;i++){
   const c=centres[i],d=mesh.samplingGeometry==='spherical'?(Math.hypot(...c)-Math.hypot(...point))**2:axis>=0?(Math.hypot(...radial.map(j=>c[j]))-Math.hypot(...radial.map(j=>point[j])))**2+(c[axis]-point[axis])**2:c.reduce((n,v,j)=>n+(v-point[j])**2,0);
@@ -63,7 +63,7 @@ async function rawSource(source,context){
  if(values.length>50000)throw new Error('单幅剖面超过 50000 点，请使用历史统计或交付抽样曲线数据');
  const rows=values.map((value,i)=>{
   let x=i;
-  if(axis==='r'){if(meta.profileAxis!=='cell'&&data.r)x=data.r[i];else if(mesh?.cellCenters){const p=mesh.cellCenters[i],a=mesh.reconstruction?.axis||'z';x=Math.hypot(...p.filter((_,k)=>k!=='xyz'.indexOf(a)));}else throw new Error('当前结果没有径向坐标');}
+  if(axis==='r'){if(meta.profileAxis!=='cell'&&data.r)x=data.r[i];else if(mesh?.cellCenters){const p=mesh.cellCenters[i],a=mesh.reconstruction?.axis||mesh.wedgeGeometry?.axis||'z';x=Math.hypot(...p.filter((_,k)=>k!=='xyz'.indexOf(a)));}else throw new Error('当前结果没有径向坐标');}
   else if(axis!=='cell'){if(!mesh?.cellCenters)throw new Error('当前结果没有真实单元坐标');x=mesh.cellCenters[i]['xyz'.indexOf(axis)];}
   if(!Number.isFinite(x))throw new Error('图表坐标缺失');return{x,value};
  });

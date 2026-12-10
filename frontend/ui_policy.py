@@ -16,34 +16,16 @@ def content_key(node):
 def clean_document(document):
     if not document:return None,[]
     document=copy.deepcopy(document);seen=set();removed=[]
-    # Keep the citation at the conclusion. Alternate tabs and conditional
-    # panels still need their own evidence when the other panel is hidden.
-    inline=set();used=set()
     def scopes(node,scope):
         for child in node.get('children',[]):
             local=scope+(child['id'],) if node['type']=='tabs' or 'visible' in child else scope
             yield child,local
-    def collect_inline(node,scope):
-        if node['type']=='metric' or node['type']=='text' and SCALAR_TEXT.fullmatch(node.get('text','')):return
-        inline.update((scope,k) for k in node.get('evidence',[]))
-        for child,local in scopes(node,scope):collect_inline(child,local)
-    for slot in ('root','aside'):
-        if document.get(slot):collect_inline(document[slot],(document[slot]['id'],) if 'visible' in document[slot] else ())
     def visit(node,scope=()):
-        if node['type']=='metric' or node['type']=='text' and SCALAR_TEXT.fullmatch(node.get('text','')):removed.append(node['id']);return None
+        node.pop('evidence',None)
+        if node['type'] in {'metric','evidence'} or node['type']=='text' and SCALAR_TEXT.fullmatch(node.get('text','')):removed.append(node['id']);return None
         original_key=content_key(node) if 'children' not in node and node['type'] not in {'controls','button'} else None
         if original_key and (scope,original_key) in seen:
             removed.append(node['id']);return None
-        for key in ('evidence','claims'):
-            if key not in node:continue
-            keep=[]
-            for claim in node[key]:
-                ref=(scope,claim)
-                if ref in used or key=='claims' and ref in inline:continue
-                keep.append(claim);used.add(ref)
-            if keep:node[key]=keep
-            else:node.pop(key)
-            if key=='claims' and not keep:removed.append(node['id']);return None
         if 'children' in node:
             node['children']=[value for child,local in scopes(node,scope) if (value:=visit(child,local))]
             if not node['children']:removed.append(node['id']);return None
@@ -66,3 +48,22 @@ def clean_document(document):
     if aside:document['aside']=aside
     else:document.pop('aside',None)
     return document,removed
+
+
+def check_result_copy(document, previous):
+    # Only review new or edited copy. Unrelated edits to legacy layouts stay possible.
+    from adaptive_ui import walk_ui
+    def copy_fields(doc):
+        return {(n['id'],key):n[key] for n in walk_ui(doc) for key in ('text','caption')
+                if isinstance(n.get(key),str) and (key=='caption' or n['type']=='text')}
+    before,after=copy_fields(previous),copy_fields(document)
+    changed_notes=False
+    for (ident,key),value in after.items():
+        if before.get((ident,key))==value:continue
+        limit=180 if key=='text' else 120
+        if len(value.strip())>limit:
+            raise ValueError(f'{ident} 的文字过长。请围绕本轮所问，提炼结论、关键数值与必要条件，在 {limit} 字内重新撰写。完整过程留在 DSH 或报告。')
+        changed_notes|=key=='text'
+    total=lambda fields:sum(len(v.strip()) for (_,key),v in fields.items() if key=='text')
+    if changed_notes and total(after)>360 and total(after)>=total(before):
+        raise ValueError('结果说明过多，请合并重复内容，只保留本轮最重要的结论；主区和侧栏文字卡合计控制在 360 字以内。')
